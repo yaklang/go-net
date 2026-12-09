@@ -2,12 +2,11 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"testing"
+	"testing/synctest"
 )
 
 func testSides(t *testing.T, name string, f func(*testing.T, connSide)) {
@@ -18,12 +17,32 @@ func testSides(t *testing.T, name string, f func(*testing.T, connSide)) {
 	t.Run(name+"client", func(t *testing.T) { f(t, clientSide) })
 }
 
+func testSidesSynctest(t *testing.T, name string, f func(*testing.T, connSide)) {
+	t.Helper()
+	testSides(t, name, func(t *testing.T, side connSide) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			f(t, side)
+		})
+	})
+}
+
 func testStreamTypes(t *testing.T, name string, f func(*testing.T, streamType)) {
 	if name != "" {
 		name += "/"
 	}
 	t.Run(name+"bidi", func(t *testing.T) { f(t, bidiStream) })
 	t.Run(name+"uni", func(t *testing.T) { f(t, uniStream) })
+}
+
+func testStreamTypesSynctest(t *testing.T, name string, f func(*testing.T, streamType)) {
+	t.Helper()
+	testStreamTypes(t, name, func(t *testing.T, stype streamType) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			f(t, stype)
+		})
+	})
 }
 
 func testSidesAndStreamTypes(t *testing.T, name string, f func(*testing.T, connSide, streamType)) {
@@ -35,3 +54,26 @@ func testSidesAndStreamTypes(t *testing.T, name string, f func(*testing.T, connS
 	t.Run(name+"server/uni", func(t *testing.T) { f(t, serverSide, uniStream) })
 	t.Run(name+"client/uni", func(t *testing.T) { f(t, clientSide, uniStream) })
 }
+
+func testSidesAndStreamTypesSynctest(t *testing.T, name string, f func(*testing.T, connSide, streamType)) {
+	t.Helper()
+	testSidesAndStreamTypes(t, name, func(t *testing.T, side connSide, stype streamType) {
+		t.Helper()
+		synctest.Test(t, func(t *testing.T) {
+			f(t, side, stype)
+		})
+	})
+}
+
+func synctestSubtest(t *testing.T, name string, f func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) {
+		t.Helper()
+		synctest.Test(t, f)
+	})
+}
+
+type testReader struct {
+	read func([]byte) (n int, err error)
+}
+
+func (r *testReader) Read(p []byte) (n int, err error) { return r.read(p) }

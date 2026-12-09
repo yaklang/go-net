@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -52,7 +50,7 @@ func (c *Conn) maybeSend(now time.Time) (next time.Time) {
 		// Prepare to write a datagram of at most maxSendSize bytes.
 		c.w.reset(c.loss.maxSendSize())
 
-		dstConnID, ok := c.connIDState.dstConnID()
+		dstConnID, ok := c.connIDState.dstConnIDForPath(c.path)
 		if !ok {
 			// It is currently not possible for us to end up without a connection ID,
 			// but handle the case anyway.
@@ -83,7 +81,7 @@ func (c *Conn) maybeSend(now time.Time) (next time.Time) {
 			}
 			sentInitial = c.w.finishProtectedLongHeaderPacket(pnumMaxAcked, c.keysInitial.w, p)
 			if sentInitial != nil {
-				// Client initial packets and ack-eliciting server initial packaets
+				// Client initial packets and ack-eliciting server initial packets
 				// need to be sent in a datagram padded to at least 1200 bytes.
 				// We can't add the padding yet, however, since we may want to
 				// coalesce additional packets with this one.
@@ -144,6 +142,10 @@ func (c *Conn) maybeSend(now time.Time) (next time.Time) {
 			}
 			if sent := c.w.finish1RTTPacket(pnum, pnumMaxAcked, dstConnID, &c.keysAppData); sent != nil {
 				c.packetSent(now, appDataSpace, sent)
+				if c.skip.shouldSkip(pnum + 1) {
+					c.loss.skipNumber(now, appDataSpace)
+					c.skip.updateNumberSkip(c)
+				}
 			}
 		}
 
@@ -180,8 +182,8 @@ func (c *Conn) maybeSend(now time.Time) (next time.Time) {
 		}
 
 		c.endpoint.sendDatagram(datagram{
-			b:        buf,
-			peerAddr: c.peerAddr,
+			b:    buf,
+			path: pathAddrs{peer: c.path.peer},
 		})
 	}
 }
@@ -230,7 +232,7 @@ func (c *Conn) appendFrames(now time.Time, space numberSpace, pnum packetNumber,
 			// Either we are willing to send an ACK-only packet,
 			// or we've added additional frames.
 			c.acks[space].sentAck()
-			if !c.w.sent.ackEliciting && c.shouldMakePacketAckEliciting() {
+			if !c.w.sent.ackEliciting && c.shouldMakePacketAckEliciting(space) {
 				c.w.appendPingFrame()
 			}
 		}()
@@ -238,6 +240,15 @@ func (c *Conn) appendFrames(now time.Time, space numberSpace, pnum packetNumber,
 	if limit != ccOK {
 		return
 	}
+	if space == initialSpace && c.w.dgramLim < paddedInitialDatagramSize {
+		// The anti-amplification limit prevents us from sending a 1200-byte packet.
+		// (This implies we're a server, since clients don't have an anti-amp limit.)
+		// As a server, this prevents us from adding any ack-eliciting frames to the
+		// packet, so return now. We might still be able to send ACK frames
+		// without padding, if we added any above.
+		return
+	}
+
 	pto := c.loss.ptoExpired
 
 	// TODO: Add all the other frames we can send.
@@ -285,7 +296,7 @@ func (c *Conn) appendFrames(now time.Time, space numberSpace, pnum packetNumber,
 			return
 		}
 
-		if !c.appendKeepAlive(now) {
+		if !c.appendKeepAlive() {
 			return
 		}
 	}
@@ -311,7 +322,7 @@ func (c *Conn) appendFrames(now time.Time, space numberSpace, pnum packetNumber,
 	//
 	// A client discards Initial keys when it first sends a Handshake packet
 	// (RFC 9001 Section 4.9.1). Handshake keys are discarded when the handshake
-	// is confirmed (RFC 9001 Section  4.9.2). The PTO timer is not set for the
+	// is confirmed (RFC 9001 Section 4.9.2). The PTO timer is not set for the
 	// Application Data packet number space until the handshake is confirmed
 	// (RFC 9002 Section 6.2.1). Therefore, the only times a PTO probe can fire
 	// while data for multiple spaces is in flight are:
@@ -344,7 +355,13 @@ func (c *Conn) appendFrames(now time.Time, space numberSpace, pnum packetNumber,
 
 // shouldMakePacketAckEliciting is called when sending a packet containing nothing but an ACK frame.
 // It reports whether we should add a PING frame to the packet to make it ack-eliciting.
-func (c *Conn) shouldMakePacketAckEliciting() bool {
+func (c *Conn) shouldMakePacketAckEliciting(space numberSpace) bool {
+	if space == initialSpace && c.side == serverSide && c.w.dgramLim < paddedInitialDatagramSize {
+		// We are a server sending an Initial packet while at our anti-amplification limit.
+		// If we make the packet ack-eliciting, we need to pad its datagram to 1200 bytes,
+		// but we lack the ability to do so. Don't make this packet ack-eliciting.
+		return false
+	}
 	if c.keysAppData.needAckEliciting() {
 		// The peer has initiated a key update.
 		// We haven't sent them any packets yet in the new phase.
@@ -372,7 +389,7 @@ func (c *Conn) appendAckFrame(now time.Time, space numberSpace) bool {
 		return false
 	}
 	d := unscaledAckDelayFromDuration(delay, ackDelayExponent)
-	return c.w.appendAckFrame(seen, d)
+	return c.w.appendAckFrame(seen, d, c.acks[space].ecn)
 }
 
 func (c *Conn) appendConnectionCloseFrame(now time.Time, space numberSpace, err error) {
@@ -380,7 +397,7 @@ func (c *Conn) appendConnectionCloseFrame(now time.Time, space numberSpace, err 
 	switch e := err.(type) {
 	case localTransportError:
 		c.w.appendConnectionCloseTransportFrame(e.code, 0, e.reason)
-	case *ApplicationError:
+	case *ConnectionCloseError:
 		if space != appDataSpace {
 			// "CONNECTION_CLOSE frames signaling application errors (type 0x1d)
 			// MUST only appear in the application data packet number space."

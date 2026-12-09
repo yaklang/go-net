@@ -2,14 +2,13 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -38,16 +37,22 @@ type Endpoint struct {
 }
 
 type endpointTestHooks interface {
-	timeNow() time.Time
-	newConn(c *Conn)
+	newConn(c *Conn, cids newServerConnIDs)
 }
 
 // A packetConn is the interface to sending and receiving UDP packets.
 type packetConn interface {
 	Close() error
 	LocalAddr() netip.AddrPort
-	Read(f func(*datagram))
+	Read(f func(*datagram)) error
 	Write(datagram) error
+
+	// LocalAddrFor reports the local address to use to send to a remote address.
+	// If the networking implementation doesn't support asking this question,
+	// it returns an invalid address and no error.
+	// If the implementation does support the question but the question cannot be answered
+	// (because there is no route, say), it returns an error.
+	LocalAddrFor(remoteAddr netip.AddrPort) (netip.AddrPort, error)
 }
 
 // Listen listens on a local network address.
@@ -127,7 +132,8 @@ func (e *Endpoint) LocalAddr() netip.AddrPort {
 //
 // Close aborts every open connection.
 // Data in stream read and write buffers is discarded.
-// It waits for the peers of any open connection to acknowledge the connection has been closed.
+// It waits for the peers of any open connection to acknowledge the connection
+// has been closed, unless the given context has expired or is canceled.
 func (e *Endpoint) Close(ctx context.Context) error {
 	e.acceptQueue.close(errors.New("endpoint closed"))
 
@@ -137,32 +143,43 @@ func (e *Endpoint) Close(ctx context.Context) error {
 	e.connsMu.Lock()
 	if !e.closing {
 		e.closing = true // setting e.closing prevents new conns from being created
-		for c := range e.conns {
-			conns = append(conns, c)
-		}
 		if len(e.conns) == 0 {
 			e.packetConn.Close()
 		}
+	}
+	// Copy the conns even if e.closing was already true. That way, if Close is
+	// called with context.Background, and then again with a canceled context
+	// concurrently, the Close with canceled context will terminate the
+	// connections immediately as expected rather than waiting on the first
+	// Close.
+	for c := range e.conns {
+		conns = append(conns, c)
 	}
 	e.connsMu.Unlock()
 
 	for _, c := range conns {
 		c.Abort(localTransportError{code: errNo})
 	}
+
 	select {
-	case <-e.closec:
 	case <-ctx.Done():
-		for _, c := range conns {
-			c.exit()
-		}
-		return ctx.Err()
+	case <-e.closec:
 	}
-	return nil
+	for _, c := range conns {
+		c.exit()
+	}
+	// We should only return once all conn loops and the listen loop exit.
+	// That is, there should no longer be any lingering goroutines.
+	for _, c := range conns {
+		<-c.donec
+	}
+	<-e.closec
+	return ctx.Err()
 }
 
 // Accept waits for and returns the next connection.
 func (e *Endpoint) Accept(ctx context.Context) (*Conn, error) {
-	return e.acceptQueue.get(ctx, nil)
+	return e.acceptQueue.get(ctx)
 }
 
 // Dial creates and returns a connection to a network address.
@@ -234,12 +251,13 @@ func (e *Endpoint) connDrained(c *Conn) {
 
 func (e *Endpoint) listen() {
 	defer close(e.closec)
-	e.packetConn.Read(func(m *datagram) {
+	err := e.packetConn.Read(func(m *datagram) {
 		if e.connsMap.updateNeeded.Load() {
 			e.connsMap.applyUpdates()
 		}
 		e.handleDatagram(m)
 	})
+	e.acceptQueue.close(fmt.Errorf("packet connection closed: %v", err))
 }
 
 func (e *Endpoint) handleDatagram(m *datagram) {
@@ -271,25 +289,21 @@ func (e *Endpoint) handleUnknownDestinationDatagram(m *datagram) {
 	if len(m.b) < minimumValidPacketSize {
 		return
 	}
-	var now time.Time
-	if e.testHooks != nil {
-		now = e.testHooks.timeNow()
-	} else {
-		now = time.Now()
-	}
+	now := time.Now()
 	// Check to see if this is a stateless reset.
 	var token statelessResetToken
 	copy(token[:], m.b[len(m.b)-len(token):])
+	peerAddr := m.path.peer
 	if c := e.connsMap.byResetToken[token]; c != nil {
 		c.sendMsg(func(now time.Time, c *Conn) {
-			c.handleStatelessReset(now, token)
+			c.handleStatelessReset(now, token, peerAddr)
 		})
 		return
 	}
 	// If this is a 1-RTT packet, there's nothing productive we can do with it.
 	// Send a stateless reset if possible.
 	if !isLongHeader(m.b[0]) {
-		e.maybeSendStatelessReset(m.b, m.peerAddr)
+		e.maybeSendStatelessReset(m.b, m.path.peer)
 		return
 	}
 	p, ok := parseGenericLongHeaderPacket(m.b)
@@ -303,7 +317,7 @@ func (e *Endpoint) handleUnknownDestinationDatagram(m *datagram) {
 		return
 	default:
 		// Unknown version.
-		e.sendVersionNegotiation(p, m.peerAddr)
+		e.sendVersionNegotiation(p, m.path.peer)
 		return
 	}
 	if getPacketType(m.b) != packetTypeInitial {
@@ -318,6 +332,12 @@ func (e *Endpoint) handleUnknownDestinationDatagram(m *datagram) {
 		// We are not configured to accept connections.
 		return
 	}
+	if len(p.srcConnID) > maxConnIDLen || len(p.dstConnID) > maxConnIDLen {
+		// Enforce QUICv1 connection ID length limits.
+		// https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2-3.12.1
+		// https://www.rfc-editor.org/rfc/rfc9000.html#section-17.2-3.16.1
+		return
+	}
 	cids := newServerConnIDs{
 		srcConnID: p.srcConnID,
 		dstConnID: p.dstConnID,
@@ -325,7 +345,7 @@ func (e *Endpoint) handleUnknownDestinationDatagram(m *datagram) {
 	if e.listenConfig.RequireAddressValidation {
 		var ok bool
 		cids.retrySrcConnID = p.dstConnID
-		cids.originalDstConnID, ok = e.validateInitialAddress(now, p, m.peerAddr)
+		cids.originalDstConnID, ok = e.validateInitialAddress(now, p, m.path.peer)
 		if !ok {
 			return
 		}
@@ -333,7 +353,7 @@ func (e *Endpoint) handleUnknownDestinationDatagram(m *datagram) {
 		cids.originalDstConnID = p.dstConnID
 	}
 	var err error
-	c, err := e.newConn(now, e.listenConfig, serverSide, cids, "", m.peerAddr)
+	c, err := e.newConn(now, e.listenConfig, serverSide, cids, "", m.path.peer)
 	if err != nil {
 		// The accept queue is probably full.
 		// We could send a CONNECTION_CLOSE to the peer to reject the connection.
@@ -387,15 +407,15 @@ func (e *Endpoint) maybeSendStatelessReset(b []byte, peerAddr netip.AddrPort) {
 	b[0] |= fixedBit        // set fixed bit
 	copy(b[len(b)-statelessResetTokenLen:], token[:])
 	e.sendDatagram(datagram{
-		b:        b,
-		peerAddr: peerAddr,
+		b:    b,
+		path: pathAddrs{peer: peerAddr},
 	})
 }
 
 func (e *Endpoint) sendVersionNegotiation(p genericLongPacket, peerAddr netip.AddrPort) {
 	m := newDatagram()
 	m.b = appendVersionNegotiation(m.b[:0], p.srcConnID, p.dstConnID, quicVersion1)
-	m.peerAddr = peerAddr
+	m.path.peer = peerAddr
 	e.sendDatagram(*m)
 	m.recycle()
 }
@@ -420,8 +440,8 @@ func (e *Endpoint) sendConnectionClose(in genericLongPacket, peerAddr netip.Addr
 		return
 	}
 	e.sendDatagram(datagram{
-		b:        buf,
-		peerAddr: peerAddr,
+		b:    buf,
+		path: pathAddrs{peer: peerAddr},
 	})
 }
 

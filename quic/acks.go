@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -27,6 +25,15 @@ type ackState struct {
 
 	// The number of ack-eliciting packets in seen that we have not yet acknowledged.
 	unackedAckEliciting int
+
+	// Total ECN counters for this packet number space.
+	ecn ecnCounts
+}
+
+type ecnCounts struct {
+	t0 int
+	t1 int
+	ce int
 }
 
 // shouldProcess reports whether a packet should be handled or discarded.
@@ -45,10 +52,10 @@ func (acks *ackState) shouldProcess(num packetNumber) bool {
 }
 
 // receive records receipt of a packet.
-func (acks *ackState) receive(now time.Time, space numberSpace, num packetNumber, ackEliciting bool) {
+func (acks *ackState) receive(now time.Time, space numberSpace, num packetNumber, ackEliciting bool, ecn ecnBits) {
 	if ackEliciting {
 		acks.unackedAckEliciting++
-		if acks.mustAckImmediately(space, num) {
+		if acks.mustAckImmediately(space, num, ecn) {
 			acks.nextAck = now
 		} else if acks.nextAck.IsZero() {
 			// This packet does not need to be acknowledged immediately,
@@ -70,6 +77,15 @@ func (acks *ackState) receive(now time.Time, space numberSpace, num packetNumber
 	acks.seen.add(num, num+1)
 	if num == acks.seen.max() {
 		acks.maxRecvTime = now
+	}
+
+	switch ecn {
+	case ecnECT0:
+		acks.ecn.t0++
+	case ecnECT1:
+		acks.ecn.t1++
+	case ecnCE:
+		acks.ecn.ce++
 	}
 
 	// Limit the total number of ACK ranges by dropping older ranges.
@@ -94,7 +110,7 @@ func (acks *ackState) receive(now time.Time, space numberSpace, num packetNumber
 
 // mustAckImmediately reports whether an ack-eliciting packet must be acknowledged immediately,
 // or whether the ack may be deferred.
-func (acks *ackState) mustAckImmediately(space numberSpace, num packetNumber) bool {
+func (acks *ackState) mustAckImmediately(space numberSpace, num packetNumber, ecn ecnBits) bool {
 	// https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1
 	if space != appDataSpace {
 		// "[...] all ack-eliciting Initial and Handshake packets [...]"
@@ -130,6 +146,12 @@ func (acks *ackState) mustAckImmediately(space numberSpace, num packetNumber) bo
 		// there are no gaps. If it does not, there must be a gap.
 		return true
 	}
+	// "[...] packets marked with the ECN Congestion Experienced (CE) codepoint
+	// in the IP header SHOULD be acknowledged immediately [...]"
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1-9
+	if ecn == ecnCE {
+		return true
+	}
 	// "[...] SHOULD send an ACK frame after receiving at least two ack-eliciting packets."
 	// https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.2
 	//
@@ -161,10 +183,7 @@ func (acks *ackState) acksToSend(now time.Time) (nums rangeset[packetNumber], ac
 	// "[...] the delays intentionally introduced between the time the packet with the
 	// largest packet number is received and the time an acknowledgement is sent."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-13.2.5-1
-	delay := now.Sub(acks.maxRecvTime)
-	if delay < 0 {
-		delay = 0
-	}
+	delay := max(now.Sub(acks.maxRecvTime), 0)
 	return acks.seen, delay
 }
 

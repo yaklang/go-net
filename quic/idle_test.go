@@ -2,19 +2,22 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestHandshakeTimeoutExpiresServer(t *testing.T) {
+	synctest.Test(t, testHandshakeTimeoutExpiresServer)
+}
+func testHandshakeTimeoutExpiresServer(t *testing.T) {
 	const timeout = 5 * time.Second
 	tc := newTestConn(t, serverSide, func(c *Config) {
 		c.HandshakeTimeout = timeout
@@ -34,18 +37,18 @@ func TestHandshakeTimeoutExpiresServer(t *testing.T) {
 		packetTypeHandshake, debugFrameCrypto{})
 	tc.writeAckForAll()
 
-	if got, want := tc.timerDelay(), timeout; got != want {
+	if got, want := tc.timeUntilEvent(), timeout; got != want {
 		t.Errorf("connection timer = %v, want %v (handshake timeout)", got, want)
 	}
 
 	// Client sends a packet, but this does not extend the handshake timer.
-	tc.advance(1 * time.Second)
+	time.Sleep(1 * time.Second)
 	tc.writeFrames(packetTypeHandshake, debugFrameCrypto{
 		data: tc.cryptoDataIn[tls.QUICEncryptionLevelHandshake][:1], // partial data
 	})
 	tc.wantIdle("handshake is not complete")
 
-	tc.advance(timeout - 1*time.Second)
+	time.Sleep(timeout - 1*time.Second)
 	tc.wantFrame("server closes connection after handshake timeout",
 		packetTypeHandshake, debugFrameConnectionCloseTransport{
 			code: errConnectionRefused,
@@ -53,6 +56,9 @@ func TestHandshakeTimeoutExpiresServer(t *testing.T) {
 }
 
 func TestHandshakeTimeoutExpiresClient(t *testing.T) {
+	synctest.Test(t, testHandshakeTimeoutExpiresClient)
+}
+func testHandshakeTimeoutExpiresClient(t *testing.T) {
 	const timeout = 5 * time.Second
 	tc := newTestConn(t, clientSide, func(c *Config) {
 		c.HandshakeTimeout = timeout
@@ -79,10 +85,10 @@ func TestHandshakeTimeoutExpiresClient(t *testing.T) {
 	tc.writeAckForAll()
 	tc.wantIdle("client is waiting for end of handshake")
 
-	if got, want := tc.timerDelay(), timeout; got != want {
+	if got, want := tc.timeUntilEvent(), timeout; got != want {
 		t.Errorf("connection timer = %v, want %v (handshake timeout)", got, want)
 	}
-	tc.advance(timeout)
+	time.Sleep(timeout)
 	tc.wantFrame("client closes connection after handshake timeout",
 		packetTypeHandshake, debugFrameConnectionCloseTransport{
 			code: errConnectionRefused,
@@ -112,7 +118,7 @@ func TestIdleTimeoutExpires(t *testing.T) {
 		wantTimeout:         10 * time.Second,
 	}} {
 		name := fmt.Sprintf("local=%v/peer=%v", test.localMaxIdleTimeout, test.peerMaxIdleTimeout)
-		t.Run(name, func(t *testing.T) {
+		synctestSubtest(t, name, func(t *testing.T) {
 			tc := newTestConn(t, serverSide, func(p *transportParameters) {
 				p.maxIdleTimeout = test.peerMaxIdleTimeout
 			}, func(c *Config) {
@@ -122,13 +128,13 @@ func TestIdleTimeoutExpires(t *testing.T) {
 			if got, want := tc.timeUntilEvent(), test.wantTimeout; got != want {
 				t.Errorf("new conn timeout=%v, want %v (idle timeout)", got, want)
 			}
-			tc.advance(test.wantTimeout - 1)
+			time.Sleep(test.wantTimeout - 1)
 			tc.wantIdle("connection is idle and alive prior to timeout")
 			ctx := canceledContext()
 			if err := tc.conn.Wait(ctx); err != context.Canceled {
 				t.Fatalf("conn.Wait() = %v, want Canceled", err)
 			}
-			tc.advance(1)
+			time.Sleep(1)
 			tc.wantIdle("connection exits after timeout")
 			if err := tc.conn.Wait(ctx); err != errIdleTimeout {
 				t.Fatalf("conn.Wait() = %v, want errIdleTimeout", err)
@@ -156,7 +162,7 @@ func TestIdleTimeoutKeepAlive(t *testing.T) {
 		wantTimeout: 30 * time.Second,
 	}} {
 		name := fmt.Sprintf("idle_timeout=%v/keepalive=%v", test.idleTimeout, test.keepAlive)
-		t.Run(name, func(t *testing.T) {
+		synctestSubtest(t, name, func(t *testing.T) {
 			tc := newTestConn(t, serverSide, func(c *Config) {
 				c.MaxIdleTimeout = test.idleTimeout
 				c.KeepAlivePeriod = test.keepAlive
@@ -165,9 +171,9 @@ func TestIdleTimeoutKeepAlive(t *testing.T) {
 			if got, want := tc.timeUntilEvent(), test.wantTimeout; got != want {
 				t.Errorf("new conn timeout=%v, want %v (keepalive timeout)", got, want)
 			}
-			tc.advance(test.wantTimeout - 1)
+			time.Sleep(test.wantTimeout - 1)
 			tc.wantIdle("connection is idle prior to timeout")
-			tc.advance(1)
+			time.Sleep(1)
 			tc.wantFrameType("keep-alive ping is sent", packetType1RTT,
 				debugFramePing{})
 		})
@@ -175,6 +181,9 @@ func TestIdleTimeoutKeepAlive(t *testing.T) {
 }
 
 func TestIdleLongTermKeepAliveSent(t *testing.T) {
+	synctest.Test(t, testIdleLongTermKeepAliveSent)
+}
+func testIdleLongTermKeepAliveSent(t *testing.T) {
 	// This test examines a connection sitting idle and sending periodic keep-alive pings.
 	const keepAlivePeriod = 30 * time.Second
 	tc := newTestConn(t, clientSide, func(c *Config) {
@@ -193,7 +202,7 @@ func TestIdleLongTermKeepAliveSent(t *testing.T) {
 		if got, want := tc.timeUntilEvent(), keepAlivePeriod; got != want {
 			t.Errorf("i=%v conn timeout=%v, want %v (keepalive timeout)", i, got, want)
 		}
-		tc.advance(keepAlivePeriod)
+		time.Sleep(keepAlivePeriod)
 		tc.wantFrameType("keep-alive ping is sent", packetType1RTT,
 			debugFramePing{})
 		tc.writeAckForAll()
@@ -201,6 +210,9 @@ func TestIdleLongTermKeepAliveSent(t *testing.T) {
 }
 
 func TestIdleLongTermKeepAliveReceived(t *testing.T) {
+	synctest.Test(t, testIdleLongTermKeepAliveReceived)
+}
+func testIdleLongTermKeepAliveReceived(t *testing.T) {
 	// This test examines a connection sitting idle, but receiving periodic peer
 	// traffic to keep the connection alive.
 	const idleTimeout = 30 * time.Second
@@ -209,7 +221,7 @@ func TestIdleLongTermKeepAliveReceived(t *testing.T) {
 	})
 	tc.handshake()
 	for i := 0; i < 10; i++ {
-		tc.advance(idleTimeout - 1*time.Second)
+		time.Sleep(idleTimeout - 1*time.Second)
 		tc.writeFrames(packetType1RTT, debugFramePing{})
 		if got, want := tc.timeUntilEvent(), maxAckDelay-timerGranularity; got != want {
 			t.Errorf("i=%v conn timeout=%v, want %v (max_ack_delay)", i, got, want)
@@ -222,4 +234,43 @@ func TestIdleLongTermKeepAliveReceived(t *testing.T) {
 	if err := tc.conn.Wait(ctx); err != context.Canceled {
 		t.Fatalf("conn.Wait() = %v, want Canceled", err)
 	}
+}
+
+func TestIdleKeepAliveBlockedByCongestionControl(t *testing.T) {
+	synctest.Test(t, testIdleKeepAliveBlockedByCongestionControl)
+}
+func testIdleKeepAliveBlockedByCongestionControl(t *testing.T) {
+	const keepAlivePeriod = 20 * time.Millisecond
+	tc, s := newTestConnAndLocalStream(t, serverSide, bidiStream, permissiveTransportParameters, func(c *Config) {
+		c.KeepAlivePeriod = keepAlivePeriod
+		c.MaxIdleTimeout = -1
+	})
+
+	// Fill the initial congestion window by writing to the stream until we block.
+	s.SetWriteContext(canceledContext())
+	io.Copy(s, &testReader{
+		read: func(p []byte) (n int, err error) {
+			return len(p), nil
+		},
+	})
+	tc.ignoreFrame(frameTypeStreamBase)
+	tc.wantIdle("connection is idle after filling congestion window")
+	delete(tc.ignoreFrames, frameTypeStreamBase)
+
+	// Peer sends a PING frame, which resets the keep-alive timer.
+	// The ACK won't be sent until after a delay, but just ignore it.
+	tc.writeFrames(packetType1RTT, debugFramePing{})
+	tc.ignoreFrame(frameTypeAck)
+	tc.wantIdle("connection is idle after receiving PING")
+
+	// Advance past the keep-alive period.
+	// The conn wants to send a keep-alive PING, but it can't because it's still
+	// blocked by congestion control.
+	//
+	// Then close the stream, causing the conn's event loop to run.
+	// Prior to the fix which we're validating, the loop would then busyloop trying to
+	// execute the keep-alive timer event.
+	time.Sleep(keepAlivePeriod + 1)
+	s.Close()
+	tc.wantIdle("server connection is idle after stream close")
 }

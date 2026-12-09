@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -112,6 +110,9 @@ func (rs *retryState) validateToken(now time.Time, token, srcConnID, dstConnID [
 	nonce := append([]byte{}, dstConnID...)
 	nonce = append(nonce, token[:tokenNonceLen]...)
 	ciphertext := token[tokenNonceLen:]
+	if len(nonce) != rs.aead.NonceSize() {
+		return nil, false
+	}
 
 	plaintext, err := rs.aead.Open(nil, nonce, ciphertext, rs.additionalData(srcConnID, addr))
 	if err != nil {
@@ -177,8 +178,8 @@ func (e *Endpoint) sendRetry(now time.Time, p genericLongPacket, peerAddr netip.
 		token:     token,
 	})
 	e.sendDatagram(datagram{
-		b:        b,
-		peerAddr: peerAddr,
+		b:    b,
+		path: pathAddrs{peer: peerAddr},
 	})
 }
 

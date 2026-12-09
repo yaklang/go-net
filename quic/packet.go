@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -17,14 +15,16 @@ import (
 // https://www.rfc-editor.org/rfc/rfc9000.html#section-17
 type packetType byte
 
+// handleFrames requires packetType values to be usable in a bitmask.
 const (
-	packetTypeInvalid = packetType(iota)
-	packetTypeInitial
+	packetTypeInitial = packetType(1 << iota)
 	packetType0RTT
 	packetTypeHandshake
 	packetTypeRetry
 	packetType1RTT
 	packetTypeVersionNegotiation
+
+	packetTypeInvalid packetType = 0
 )
 
 func (p packetType) String() string {
@@ -251,16 +251,16 @@ func parseGenericLongHeaderPacket(b []byte) (p genericLongPacket, ok bool) {
 	}
 	b = b[n:]
 	// Destination Connection ID Length (8),
-	// Destination Connection ID (0..2048),
+	// Destination Connection ID (0..2040),
 	p.dstConnID, n = quicwire.ConsumeUint8Bytes(b)
-	if n < 0 || len(p.dstConnID) > 2048/8 {
+	if n < 0 {
 		return genericLongPacket{}, false
 	}
 	b = b[n:]
 	// Source Connection ID Length (8),
-	// Source Connection ID (0..2048),
+	// Source Connection ID (0..2040),
 	p.srcConnID, n = quicwire.ConsumeUint8Bytes(b)
-	if n < 0 || len(p.dstConnID) > 2048/8 {
+	if n < 0 {
 		return genericLongPacket{}, false
 	}
 	b = b[n:]

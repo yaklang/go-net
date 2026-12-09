@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -14,13 +12,16 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"golang.org/x/net/internal/quic/quicwire"
 )
 
 func TestStreamWriteBlockedByOutputBuffer(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 		const writeBufferSize = 4
 		tc := newTestConn(t, clientSide, permissiveTransportParameters, func(c *Config) {
@@ -81,7 +82,7 @@ func TestStreamWriteBlockedByOutputBuffer(t *testing.T) {
 }
 
 func TestStreamWriteBlockedByStreamFlowControl(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		ctx := canceledContext()
 		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 		tc := newTestConn(t, clientSide, func(p *transportParameters) {
@@ -151,7 +152,7 @@ func TestStreamIgnoresMaxStreamDataReduction(t *testing.T) {
 	// "A sender MUST ignore any MAX_STREAM_DATA [...] frames that
 	// do not increase flow control limits."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-4.1-9
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		ctx := canceledContext()
 		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 		tc := newTestConn(t, clientSide, func(p *transportParameters) {
@@ -220,7 +221,7 @@ func TestStreamIgnoresMaxStreamDataReduction(t *testing.T) {
 }
 
 func TestStreamWriteBlockedByWriteBufferLimit(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
 		const maxWriteBuffer = 4
 		tc := newTestConn(t, clientSide, func(p *transportParameters) {
@@ -394,54 +395,76 @@ func TestStreamReceive(t *testing.T) {
 			wantEOF: true,
 		}},
 	}} {
-		testStreamTypes(t, test.name, func(t *testing.T, styp streamType) {
-			tc := newTestConn(t, serverSide)
-			tc.handshake()
-			sid := newStreamID(clientSide, styp, 0)
-			var s *Stream
-			got := make([]byte, len(want))
-			var total int
-			for _, f := range test.frames {
-				t.Logf("receive [%v,%v)", f.start, f.end)
-				tc.writeFrames(packetType1RTT, debugFrameStream{
-					id:   sid,
-					off:  f.start,
-					data: want[f.start:f.end],
-					fin:  f.fin,
-				})
-				if s == nil {
-					s = tc.acceptStream()
-				}
-				for {
-					n, err := s.Read(got[total:])
-					t.Logf("s.Read() = %v, %v", n, err)
-					total += n
-					if f.wantEOF && err != io.EOF {
-						t.Fatalf("Read() error = %v; want io.EOF", err)
-					}
-					if !f.wantEOF && err == io.EOF {
-						t.Fatalf("Read() error = io.EOF, want something else")
-					}
-					if err != nil {
-						break
-					}
-				}
-				if total != f.want {
-					t.Fatalf("total bytes read = %v, want %v", total, f.want)
-				}
-				for i := 0; i < total; i++ {
-					if got[i] != want[i] {
-						t.Fatalf("byte %v differs: got %v, want %v", i, got[i], want[i])
-					}
-				}
+		for _, buffered := range []bool{true, false} {
+			name := test.name
+			if buffered {
+				name += "/buffered"
+			} else {
+				name += "/unbuffered"
 			}
-		})
+			testStreamTypesSynctest(t, name, func(t *testing.T, styp streamType) {
+				tc := newTestConn(t, serverSide)
+				tc.handshake()
+				sid := newStreamID(clientSide, styp, 0)
+				var s *Stream
+				got := make([]byte, len(want))
+				var total int
+
+				// readAndVerify reads all the data that has been buffered in s
+				// so far, and verifies whether it contains the expected bytes
+				// and EOF.
+				readAndVerify := func(wantEOF bool, wantTotal int) {
+					for {
+						n, err := s.Read(got[total:])
+						t.Logf("s.Read() = %v, %v", n, err)
+						total += n
+						if wantEOF && err != io.EOF {
+							t.Fatalf("Read() error = %v; want io.EOF", err)
+						}
+						if !wantEOF && err == io.EOF {
+							t.Fatalf("Read() error = io.EOF, want something else")
+						}
+						if err != nil {
+							break
+						}
+					}
+					if total != wantTotal {
+						t.Fatalf("total bytes read = %v, want %v", total, wantTotal)
+					}
+					for i := 0; i < total; i++ {
+						if got[i] != want[i] {
+							t.Fatalf("byte %v differs: got %v, want %v", i, got[i], want[i])
+						}
+					}
+				}
+
+				for _, f := range test.frames {
+					t.Logf("receive [%v,%v)", f.start, f.end)
+					tc.writeFrames(packetType1RTT, debugFrameStream{
+						id:   sid,
+						off:  f.start,
+						data: want[f.start:f.end],
+						fin:  f.fin,
+					})
+					if s == nil {
+						s = tc.acceptStream()
+					}
+					if !buffered {
+						readAndVerify(f.wantEOF, f.want)
+					}
+				}
+				if buffered {
+					finalFrame := test.frames[len(test.frames)-1]
+					readAndVerify(finalFrame.wantEOF, finalFrame.want)
+				}
+			})
+		}
 	}
 
 }
 
 func TestStreamReceiveExtendsStreamWindow(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		const maxWindowSize = 20
 		ctx := canceledContext()
 		tc := newTestConn(t, serverSide, func(c *Config) {
@@ -486,7 +509,7 @@ func TestStreamReceiveViolatesStreamDataLimit(t *testing.T) {
 	// "A receiver MUST close the connection with an error of type FLOW_CONTROL_ERROR if
 	// the sender violates the advertised [...] stream data limits [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-4.1-8
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		const maxStreamData = 10
 		for _, test := range []struct {
 			off  int64
@@ -523,7 +546,7 @@ func TestStreamReceiveViolatesStreamDataLimit(t *testing.T) {
 }
 
 func TestStreamReceiveDuplicateDataDoesNotViolateLimits(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		const maxData = 10
 		tc := newTestConn(t, serverSide, func(c *Config) {
 			// TODO: Add connection-level maximum data here as well.
@@ -546,7 +569,7 @@ func TestStreamReceiveEmptyEOF(t *testing.T) {
 	// A stream receives some data, we read a byte of that data
 	// (causing the rest to be pulled into the s.inbuf buffer),
 	// and then we receive a FIN with no additional data.
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndRemoteStream(t, serverSide, styp, permissiveTransportParameters)
 		want := []byte{1, 2, 3}
 		tc.writeFrames(packetType1RTT, debugFrameStream{
@@ -570,7 +593,7 @@ func TestStreamReceiveEmptyEOF(t *testing.T) {
 
 func TestStreamReadByteFromOneByteStream(t *testing.T) {
 	// ReadByte on the only byte of a stream should not return an error.
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndRemoteStream(t, serverSide, styp, permissiveTransportParameters)
 		want := byte(1)
 		tc.writeFrames(packetType1RTT, debugFrameStream{
@@ -610,7 +633,7 @@ func finalSizeTest(t *testing.T, wantErr transportError, f func(tc *testConn, si
 				})
 			},
 		}} {
-			t.Run(test.name, func(t *testing.T) {
+			synctestSubtest(t, test.name, func(t *testing.T) {
 				tc := newTestConn(t, serverSide, opts...)
 				tc.handshake()
 				sid := newStreamID(clientSide, styp, 0)
@@ -664,7 +687,7 @@ func TestStreamDataBeyondFinalSize(t *testing.T) {
 	// "A receiver SHOULD treat receipt of data at or beyond
 	// the final size as an error of type FINAL_SIZE_ERROR [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-4.5-5
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc := newTestConn(t, serverSide)
 		tc.handshake()
 		sid := newStreamID(clientSide, styp, 0)
@@ -690,7 +713,7 @@ func TestStreamDataBeyondFinalSize(t *testing.T) {
 }
 
 func TestStreamReceiveUnblocksReader(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc := newTestConn(t, serverSide)
 		tc.handshake()
 		want := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
@@ -748,7 +771,7 @@ func TestStreamReceiveUnblocksReader(t *testing.T) {
 // It then sends the returned frame (STREAM, STREAM_DATA_BLOCKED, etc.)
 // to the conn and expects a STREAM_STATE_ERROR.
 func testStreamSendFrameInvalidState(t *testing.T, f func(sid streamID) debugFrame) {
-	testSides(t, "stream_not_created", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "stream_not_created", func(t *testing.T, side connSide) {
 		tc := newTestConn(t, side, permissiveTransportParameters)
 		tc.handshake()
 		tc.writeFrames(packetType1RTT, f(newStreamID(side, bidiStream, 0)))
@@ -757,7 +780,7 @@ func testStreamSendFrameInvalidState(t *testing.T, f func(sid streamID) debugFra
 				code: errStreamState,
 			})
 	})
-	testSides(t, "uni_stream", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "uni_stream", func(t *testing.T, side connSide) {
 		ctx := canceledContext()
 		tc := newTestConn(t, side, permissiveTransportParameters)
 		tc.handshake()
@@ -825,7 +848,7 @@ func TestStreamDataBlockedInvalidState(t *testing.T) {
 // It then sends the returned frame (MAX_STREAM_DATA, STOP_SENDING, etc.)
 // to the conn and expects a STREAM_STATE_ERROR.
 func testStreamReceiveFrameInvalidState(t *testing.T, f func(sid streamID) debugFrame) {
-	testSides(t, "stream_not_created", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "stream_not_created", func(t *testing.T, side connSide) {
 		tc := newTestConn(t, side)
 		tc.handshake()
 		tc.writeFrames(packetType1RTT, f(newStreamID(side, bidiStream, 0)))
@@ -834,7 +857,7 @@ func testStreamReceiveFrameInvalidState(t *testing.T, f func(sid streamID) debug
 				code: errStreamState,
 			})
 	})
-	testSides(t, "uni_stream", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "uni_stream", func(t *testing.T, side connSide) {
 		tc := newTestConn(t, side)
 		tc.handshake()
 		tc.writeFrames(packetType1RTT, f(newStreamID(side.peer(), uniStream, 0)))
@@ -875,6 +898,9 @@ func TestStreamMaxStreamDataInvalidState(t *testing.T) {
 }
 
 func TestStreamOffsetTooLarge(t *testing.T) {
+	synctest.Test(t, testStreamOffsetTooLarge)
+}
+func testStreamOffsetTooLarge(t *testing.T) {
 	// "Receipt of a frame that exceeds [2^62-1] MUST be treated as a
 	// connection error of type FRAME_ENCODING_ERROR or FLOW_CONTROL_ERROR."
 	// https://www.rfc-editor.org/rfc/rfc9000.html#section-19.8-9
@@ -896,6 +922,9 @@ func TestStreamOffsetTooLarge(t *testing.T) {
 }
 
 func TestStreamReadFromWriteOnlyStream(t *testing.T) {
+	synctest.Test(t, testStreamReadFromWriteOnlyStream)
+}
+func testStreamReadFromWriteOnlyStream(t *testing.T) {
 	_, s := newTestConnAndLocalStream(t, serverSide, uniStream, permissiveTransportParameters)
 	buf := make([]byte, 10)
 	wantErr := "read from write-only stream"
@@ -905,6 +934,9 @@ func TestStreamReadFromWriteOnlyStream(t *testing.T) {
 }
 
 func TestStreamWriteToReadOnlyStream(t *testing.T) {
+	synctest.Test(t, testStreamWriteToReadOnlyStream)
+}
+func testStreamWriteToReadOnlyStream(t *testing.T) {
 	_, s := newTestConnAndRemoteStream(t, serverSide, uniStream)
 	buf := make([]byte, 10)
 	wantErr := "write to read-only stream"
@@ -914,6 +946,9 @@ func TestStreamWriteToReadOnlyStream(t *testing.T) {
 }
 
 func TestStreamReadFromClosedStream(t *testing.T) {
+	synctest.Test(t, testStreamReadFromClosedStream)
+}
+func testStreamReadFromClosedStream(t *testing.T) {
 	tc, s := newTestConnAndRemoteStream(t, serverSide, bidiStream, permissiveTransportParameters)
 	s.CloseRead()
 	tc.wantFrame("CloseRead sends a STOP_SENDING frame",
@@ -936,22 +971,38 @@ func TestStreamReadFromClosedStream(t *testing.T) {
 }
 
 func TestStreamCloseReadWithAllDataReceived(t *testing.T) {
-	tc, s := newTestConnAndRemoteStream(t, serverSide, bidiStream, permissiveTransportParameters)
-	tc.writeFrames(packetType1RTT, debugFrameStream{
-		id:   s.id,
-		data: []byte{1, 2, 3},
-		fin:  true,
-	})
-	s.CloseRead()
-	tc.wantIdle("CloseRead in Data Recvd state doesn't need to send STOP_SENDING")
-	// We had all the data for the stream, but CloseRead discarded it.
-	wantErr := "read from closed stream"
-	if n, err := s.Read(make([]byte, 16)); err == nil || !strings.Contains(err.Error(), wantErr) {
-		t.Errorf("s.Read() = %v, %v; want error %q", n, err, wantErr)
+	for _, read := range []bool{true, false} {
+		name := "with partial read"
+		if !read {
+			name = "without partial read"
+		}
+		synctestSubtest(t, name, func(t *testing.T) {
+			tc, s := newTestConnAndRemoteStream(t, serverSide, bidiStream, permissiveTransportParameters)
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				data: []byte{1, 2, 3},
+				fin:  true,
+			})
+			if read {
+				if _, err := s.Read(make([]byte, 1)); err != nil {
+					t.Fatalf("s.Read() = %v", err)
+				}
+			}
+			s.CloseRead()
+			tc.wantIdle("CloseRead in Data Recvd state doesn't need to send STOP_SENDING")
+			// We had all the data for the stream, but CloseRead discarded it.
+			wantErr := "read from closed stream"
+			if n, err := s.Read(make([]byte, 16)); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("s.Read() = %v, %v; want error %q", n, err, wantErr)
+			}
+		})
 	}
 }
 
 func TestStreamWriteToClosedStream(t *testing.T) {
+	synctest.Test(t, testStreamWriteToClosedStream)
+}
+func testStreamWriteToClosedStream(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, bidiStream, permissiveTransportParameters)
 	s.CloseWrite()
 	tc.wantFrame("stream is opened after being closed",
@@ -967,7 +1018,24 @@ func TestStreamWriteToClosedStream(t *testing.T) {
 	}
 }
 
+func TestStreamStopSendingSendErrorCode(t *testing.T) {
+	synctest.Test(t, testStreamStopSendingSendErrorCode)
+}
+func testStreamStopSendingSendErrorCode(t *testing.T) {
+	tc, s := newTestConnAndRemoteStream(t, serverSide, bidiStream, permissiveTransportParameters)
+	wantCode := uint64(42)
+	s.StopSending(wantCode)
+	tc.wantFrame("StopSending sends a STOP_SENDING frame",
+		packetType1RTT, debugFrameStopSending{
+			id:   s.id,
+			code: wantCode,
+		})
+}
+
 func TestStreamResetBlockedStream(t *testing.T) {
+	synctest.Test(t, testStreamResetBlockedStream)
+}
+func testStreamResetBlockedStream(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, bidiStream, permissiveTransportParameters,
 		func(c *Config) {
 			c.MaxStreamWriteBufferSize = 4
@@ -1004,6 +1072,9 @@ func TestStreamResetBlockedStream(t *testing.T) {
 }
 
 func TestStreamWriteMoreThanOnePacketOfData(t *testing.T) {
+	synctest.Test(t, testStreamWriteMoreThanOnePacketOfData)
+}
+func testStreamWriteMoreThanOnePacketOfData(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, uniStream, func(p *transportParameters) {
 		p.initialMaxStreamsUni = 1
 		p.initialMaxData = 1 << 20
@@ -1039,7 +1110,34 @@ func TestStreamWriteMoreThanOnePacketOfData(t *testing.T) {
 	}
 }
 
+func TestStreamResetWithUnsentData(t *testing.T) {
+	synctest.Test(t, testStreamResetWithUnsentData)
+}
+func testStreamResetWithUnsentData(t *testing.T) {
+	tc, s := newTestConnAndLocalStream(t, clientSide, uniStream,
+		func(p *transportParameters) {
+			p.initialMaxStreamsUni = maxStreamsLimit
+			p.initialMaxData = 0
+			p.initialMaxStreamDataUni = 1000
+		})
+
+	s.Write([]byte("data"))
+	s.Flush()
+	tc.wantIdle("data is blocked by connection-level flow control")
+
+	s.Reset(0)
+	tc.wantFrame("stream is reset",
+		packetType1RTT, debugFrameResetStream{
+			id:        s.id,
+			code:      0,
+			finalSize: 0, // We sent no bytes.
+		})
+}
+
 func TestStreamCloseWaitsForAcks(t *testing.T) {
+	synctest.Test(t, testStreamCloseWaitsForAcks)
+}
+func testStreamCloseWaitsForAcks(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, uniStream, permissiveTransportParameters)
 	data := make([]byte, 100)
 	s.Write(data)
@@ -1073,6 +1171,9 @@ func TestStreamCloseWaitsForAcks(t *testing.T) {
 }
 
 func TestStreamCloseReadOnly(t *testing.T) {
+	synctest.Test(t, testStreamCloseReadOnly)
+}
+func testStreamCloseReadOnly(t *testing.T) {
 	tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, permissiveTransportParameters)
 	if err := s.Close(); err != nil {
 		t.Errorf("s.Close() = %v, want nil", err)
@@ -1105,10 +1206,10 @@ func TestStreamCloseUnblocked(t *testing.T) {
 		name: "stream reset",
 		unblock: func(tc *testConn, s *Stream) {
 			s.Reset(0)
-			tc.wait() // wait for test conn to process the Reset
+			synctest.Wait() // wait for test conn to process the Reset
 		},
 	}} {
-		t.Run(test.name, func(t *testing.T) {
+		synctestSubtest(t, test.name, func(t *testing.T) {
 			tc, s := newTestConnAndLocalStream(t, serverSide, uniStream, permissiveTransportParameters)
 			data := make([]byte, 100)
 			s.Write(data)
@@ -1150,6 +1251,9 @@ func TestStreamCloseUnblocked(t *testing.T) {
 }
 
 func TestStreamCloseWriteWhenBlockedByStreamFlowControl(t *testing.T) {
+	synctest.Test(t, testStreamCloseWriteWhenBlockedByStreamFlowControl)
+}
+func testStreamCloseWriteWhenBlockedByStreamFlowControl(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, uniStream, permissiveTransportParameters,
 		func(p *transportParameters) {
 			//p.initialMaxData = 0
@@ -1187,7 +1291,7 @@ func TestStreamCloseWriteWhenBlockedByStreamFlowControl(t *testing.T) {
 }
 
 func TestStreamPeerResetsWithUnreadAndUnsentData(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndRemoteStream(t, serverSide, styp)
 		data := []byte{0, 1, 2, 3, 4, 5, 6, 7}
 		tc.writeFrames(packetType1RTT, debugFrameStream{
@@ -1204,15 +1308,15 @@ func TestStreamPeerResetsWithUnreadAndUnsentData(t *testing.T) {
 			finalSize: 20,
 			code:      sentCode,
 		})
-		wantErr := StreamErrorCode(sentCode)
-		if _, err := io.ReadAll(s); !errors.Is(err, wantErr) {
-			t.Fatalf("Read reset stream: ReadAll got error %v; want %v", err, wantErr)
+		wantErr := StreamError(sentCode)
+		if unread, err := io.ReadAll(s); !errors.Is(err, wantErr) || len(unread) != 0 {
+			t.Fatalf("Read reset stream: ReadAll got %x, error %v; want empty, %v", unread, err, wantErr)
 		}
 	})
 }
 
 func TestStreamPeerResetWakesBlockedRead(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndRemoteStream(t, serverSide, styp)
 		reader := runAsync(tc, func(ctx context.Context) (int, error) {
 			s.SetReadContext(ctx)
@@ -1225,7 +1329,7 @@ func TestStreamPeerResetWakesBlockedRead(t *testing.T) {
 			finalSize: 20,
 			code:      sentCode,
 		})
-		wantErr := StreamErrorCode(sentCode)
+		wantErr := StreamError(sentCode)
 		if n, err := reader.result(); n != 0 || !errors.Is(err, wantErr) {
 			t.Fatalf("Read reset stream: got %v, %v; want 0, %v", n, err, wantErr)
 		}
@@ -1233,7 +1337,7 @@ func TestStreamPeerResetWakesBlockedRead(t *testing.T) {
 }
 
 func TestStreamPeerResetFollowedByData(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndRemoteStream(t, serverSide, styp)
 		tc.writeFrames(packetType1RTT, debugFrameResetStream{
 			id:        s.id,
@@ -1250,7 +1354,7 @@ func TestStreamPeerResetFollowedByData(t *testing.T) {
 			finalSize: 4,
 			code:      2,
 		})
-		wantErr := StreamErrorCode(1)
+		wantErr := StreamError(1)
 		if n, err := s.Read(make([]byte, 16)); n != 0 || !errors.Is(err, wantErr) {
 			t.Fatalf("Read from reset stream: got %v, %v; want 0, %v", n, err, wantErr)
 		}
@@ -1258,18 +1362,20 @@ func TestStreamPeerResetFollowedByData(t *testing.T) {
 }
 
 func TestStreamResetInvalidCode(t *testing.T) {
+	synctest.Test(t, testStreamResetInvalidCode)
+}
+func testStreamResetInvalidCode(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, serverSide, uniStream, permissiveTransportParameters)
-	s.Reset(1 << 62)
-	tc.wantFrame("reset with invalid code sends a RESET_STREAM anyway",
-		packetType1RTT, debugFrameResetStream{
-			id: s.id,
-			// The code we send here isn't specified,
-			// so this could really be any value.
-			code: (1 << 62) - 1,
-		})
+	if err := s.Reset(1 << 62); err == nil {
+		t.Errorf("s.Reset with an invalid code succeeded; want error")
+	}
+	tc.wantIdle("reset with an invalid code has no effect")
 }
 
 func TestStreamResetReceiveOnly(t *testing.T) {
+	synctest.Test(t, testStreamResetReceiveOnly)
+}
+func testStreamResetReceiveOnly(t *testing.T) {
 	tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream)
 	s.Reset(0)
 	tc.wantIdle("resetting a receive-only stream has no effect")
@@ -1279,7 +1385,7 @@ func TestStreamPeerStopSendingForActiveStream(t *testing.T) {
 	// "An endpoint that receives a STOP_SENDING frame MUST send a RESET_STREAM frame if
 	// the stream is in the "Ready" or "Send" state."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-3.5-4
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndLocalStream(t, serverSide, styp, permissiveTransportParameters)
 		for i := 0; i < 4; i++ {
 			s.Write([]byte{byte(i)})
@@ -1301,8 +1407,9 @@ func TestStreamPeerStopSendingForActiveStream(t *testing.T) {
 				code:      42,
 				finalSize: 4,
 			})
-		if n, err := s.Write([]byte{0}); err == nil {
-			t.Errorf("s.Write() after STOP_SENDING = %v, %v; want error", n, err)
+		wantErr := StreamError(42)
+		if n, err := s.Write([]byte{0}); n != 0 || !errors.Is(err, wantErr) {
+			t.Errorf("s.Write() after STOP_SENDING = %v, %v; want error %v", n, err, wantErr)
 		}
 		// This ack will result in some of the previous frames being marked as lost.
 		tc.writeAckForLatest()
@@ -1311,6 +1418,9 @@ func TestStreamPeerStopSendingForActiveStream(t *testing.T) {
 }
 
 func TestStreamReceiveDataBlocked(t *testing.T) {
+	synctest.Test(t, testStreamReceiveDataBlocked)
+}
+func testStreamReceiveDataBlocked(t *testing.T) {
 	tc := newTestConn(t, serverSide, permissiveTransportParameters)
 	tc.handshake()
 	tc.ignoreFrame(frameTypeAck)
@@ -1328,7 +1438,7 @@ func TestStreamReceiveDataBlocked(t *testing.T) {
 }
 
 func TestStreamFlushExplicit(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		tc, s := newTestConnAndLocalStream(t, clientSide, styp, permissiveTransportParameters)
 		want := []byte{0, 1, 2, 3}
 		n, err := s.Write(want)
@@ -1346,6 +1456,9 @@ func TestStreamFlushExplicit(t *testing.T) {
 }
 
 func TestStreamFlushClosedStream(t *testing.T) {
+	synctest.Test(t, testStreamFlushClosedStream)
+}
+func testStreamFlushClosedStream(t *testing.T) {
 	_, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters)
 	s.Close()
@@ -1355,6 +1468,9 @@ func TestStreamFlushClosedStream(t *testing.T) {
 }
 
 func TestStreamFlushResetStream(t *testing.T) {
+	synctest.Test(t, testStreamFlushResetStream)
+}
+func testStreamFlushResetStream(t *testing.T) {
 	_, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters)
 	s.Reset(0)
@@ -1364,6 +1480,9 @@ func TestStreamFlushResetStream(t *testing.T) {
 }
 
 func TestStreamFlushStreamAfterPeerStopSending(t *testing.T) {
+	synctest.Test(t, testStreamFlushStreamAfterPeerStopSending)
+}
+func testStreamFlushStreamAfterPeerStopSending(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters)
 	s.Flush() // create the stream
@@ -1383,9 +1502,12 @@ func TestStreamFlushStreamAfterPeerStopSending(t *testing.T) {
 }
 
 func TestStreamErrorsAfterConnectionClosed(t *testing.T) {
+	synctest.Test(t, testStreamErrorsAfterConnectionClosed)
+}
+func testStreamErrorsAfterConnectionClosed(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters)
-	wantErr := &ApplicationError{Code: 42}
+	wantErr := &ConnectionCloseError{Code: 42}
 	tc.writeFrames(packetType1RTT, debugFrameConnectionCloseApplication{
 		code: wantErr.Code,
 	})
@@ -1401,7 +1523,7 @@ func TestStreamErrorsAfterConnectionClosed(t *testing.T) {
 }
 
 func TestStreamFlushImplicitExact(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		const writeBufferSize = 4
 		tc, s := newTestConnAndLocalStream(t, clientSide, styp,
 			permissiveTransportParameters,
@@ -1431,7 +1553,7 @@ func TestStreamFlushImplicitExact(t *testing.T) {
 }
 
 func TestStreamFlushImplicitLargerThanBuffer(t *testing.T) {
-	testStreamTypes(t, "", func(t *testing.T, styp streamType) {
+	testStreamTypesSynctest(t, "", func(t *testing.T, styp streamType) {
 		const writeBufferSize = 4
 		tc, s := newTestConnAndLocalStream(t, clientSide, styp,
 			permissiveTransportParameters,
@@ -1473,6 +1595,97 @@ func TestStreamFlushImplicitLargerThanBuffer(t *testing.T) {
 				data: want[8:],
 			})
 	})
+}
+
+// Test a race condition where the stream read buffer is rewritten
+// by a resent packet while being read.
+func TestStreamInbufReadRace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
+			permissiveTransportParameters)
+
+		// Read from the stream, one byte at a time.
+		// The first read moves the first chunk of stream data into s.inbuf.
+		s.SetReadContext(t.Context()) // make reads blocking again
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		wg.Go(func() {
+			for {
+				_, err := s.Read(make([]byte, 1))
+				if err != nil {
+					break
+				}
+
+				// This sleep gives the writer below a chance to resend
+				// the stream data. This happens deterministically, because
+				// we're using fake time in a synctest bubble.
+				// The sleep does not create a happens-before relationship.
+				// so the race detector can still catch any missing synchronization.
+				time.Sleep(time.Nanosecond)
+			}
+		})
+
+		// Write the same data frame several times.
+		data := make([]byte, 100)
+		for range 10 {
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				off:  0,
+				data: data,
+			})
+			time.Sleep(1 * time.Nanosecond)
+		}
+		// End the stream.
+		tc.writeFrames(packetType1RTT, debugFrameStream{
+			id:  s.id,
+			off: int64(len(data)),
+			fin: true,
+		})
+	})
+}
+
+// TestStreamWriteHappensBeforeRead verifies that a write to a stream
+// establishes a happens-before relationship with a read from the stream, as
+// seen by the race detector.
+func TestStreamWriteHappensBeforeRead(t *testing.T) {
+	// Use real UDP sockets via newLocalConnPair to avoid the synchronization
+	// inherent in the channel-based testConn infrastructure.
+	cli, srv := newLocalConnPair(t, &Config{}, &Config{})
+	var written bool
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		s, err := srv.AcceptStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+
+		if _, err := io.ReadFull(s, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Access shared variable after reading from stream. If the stream read
+		// doesn't establish happens-before with the stream write, this will be
+		// flagged as a data race.
+		if !written {
+			t.Error("written is false, want true")
+		}
+	})
+
+	s, err := cli.NewSendOnlyStream(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	written = true // Write shared variable
+	// Write to stream. This should happen-before the read of x in the
+	// goroutine.
+	_, err = s.Write([]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 type streamSide string

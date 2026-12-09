@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -21,8 +19,8 @@ func TestUDPSourceUnspecified(t *testing.T) {
 		t.Logf("%v", test.dstAddr)
 		data := []byte("source unspecified")
 		if err := test.src.Write(datagram{
-			b:        data,
-			peerAddr: test.dstAddr,
+			b:    data,
+			path: pathAddrs{peer: test.dstAddr},
 		}); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
@@ -38,9 +36,11 @@ func TestUDPSourceSpecified(t *testing.T) {
 	runUDPTest(t, func(t *testing.T, test udpTest) {
 		data := []byte("source specified")
 		if err := test.src.Write(datagram{
-			b:         data,
-			peerAddr:  test.dstAddr,
-			localAddr: test.src.LocalAddr(),
+			b: data,
+			path: pathAddrs{
+				peer:  test.dstAddr,
+				local: test.src.LocalAddr(),
+			},
 		}); err != nil {
 			t.Fatalf("Write: %v", err)
 		}
@@ -65,9 +65,11 @@ func TestUDPSourceInvalid(t *testing.T) {
 		}
 		data := []byte("source invalid")
 		if err := test.src.Write(datagram{
-			b:         data,
-			peerAddr:  test.dstAddr,
-			localAddr: localAddr,
+			b: data,
+			path: pathAddrs{
+				peer:  test.dstAddr,
+				local: localAddr,
+			},
 		}); err == nil {
 			t.Errorf("Write with invalid localAddr succeeded; want error")
 		}
@@ -82,9 +84,9 @@ func TestUDPECN(t *testing.T) {
 	runUDPTest(t, func(t *testing.T, test udpTest) {
 		for _, ecn := range []ecnBits{ecnNotECT, ecnECT1, ecnECT0, ecnCE} {
 			if err := test.src.Write(datagram{
-				b:        []byte{1, 2, 3, 4},
-				peerAddr: test.dstAddr,
-				ecn:      ecn,
+				b:    []byte{1, 2, 3, 4},
+				path: pathAddrs{peer: test.dstAddr},
+				ecn:  ecn,
 			}); err != nil {
 				t.Fatalf("Write: %v", err)
 			}
@@ -129,8 +131,6 @@ func runUDPTest(t *testing.T, f func(t *testing.T, u udpTest)) {
 				if test.srcNet == "udp6" && test.dstNet == "udp" {
 					t.Skipf("%v: no support for mapping IPv4 address to IPv6", runtime.GOOS)
 				}
-			case "plan9":
-				t.Skipf("ReadMsgUDP not supported on %s", runtime.GOOS)
 			}
 			if runtime.GOARCH == "wasm" && test.srcNet == "udp6" {
 				t.Skipf("%v: IPv6 tests fail when using wasm fake net", runtime.GOARCH)

@@ -2,25 +2,18 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"net/netip"
 	"time"
 )
 
 func (c *Conn) handleDatagram(now time.Time, dgram *datagram) (handled bool) {
-	if !c.localAddr.IsValid() {
-		// We don't have any way to tell in the general case what address we're
-		// sending packets from. Set our address from the destination address of
-		// the first packet received from the peer.
-		c.localAddr = dgram.localAddr
-	}
-	if dgram.peerAddr.IsValid() && dgram.peerAddr != c.peerAddr {
+	if dgram.path.peer.IsValid() && dgram.path.peer != c.path.peer {
 		if c.side == clientSide {
 			// "If a client receives packets from an unknown server address,
 			// the client MUST discard these packets."
@@ -31,6 +24,13 @@ func (c *Conn) handleDatagram(now time.Time, dgram *datagram) (handled bool) {
 		// so for now the server also drops packets from an unknown address.
 		return false
 	}
+
+	// Servers can't change their local address.
+	// We don't support connection migration in the client yet.
+	// Therefore, the local address of our path can never change;
+	// override the datagram's value with what we expect.
+	dgram.path.local = c.path.local
+
 	buf := dgram.b
 	c.loss.datagramReceived(now, len(buf))
 	if c.isDraining() {
@@ -73,7 +73,7 @@ func (c *Conn) handleDatagram(now time.Time, dgram *datagram) (handled bool) {
 			if len(buf) == len(dgram.b) && len(buf) > statelessResetTokenLen {
 				var token statelessResetToken
 				copy(token[:], buf[len(buf)-len(token):])
-				if c.handleStatelessReset(now, token) {
+				if c.handleStatelessReset(now, token, dgram.path.peer) {
 					return true
 				}
 			}
@@ -126,7 +126,7 @@ func (c *Conn) handleLongHeader(now time.Time, dgram *datagram, ptype packetType
 	}
 	c.connIDState.handlePacket(c, p.ptype, p.srcConnID)
 	ackEliciting := c.handleFrames(now, dgram, ptype, space, p.payload)
-	c.acks[space].receive(now, space, p.num, ackEliciting)
+	c.acks[space].receive(now, space, p.num, ackEliciting, dgram.ecn)
 	if p.ptype == packetTypeHandshake && c.side == serverSide {
 		c.loss.validateClientAddress()
 
@@ -149,7 +149,7 @@ func (c *Conn) handle1RTT(now time.Time, dgram *datagram, buf []byte) int {
 	p, err := parse1RTTPacket(buf, &c.keysAppData, connIDLen, pnumMax)
 	if err != nil {
 		// A localTransportError terminates the connection.
-		// Other errors indicate an unparseable packet, but otherwise may be ignored.
+		// Other errors indicate an unparsable packet, but otherwise may be ignored.
 		if _, ok := err.(localTransportError); ok {
 			c.abort(now, err)
 		}
@@ -176,7 +176,7 @@ func (c *Conn) handle1RTT(now time.Time, dgram *datagram, buf []byte) int {
 		c.log1RTTPacketReceived(p, buf)
 	}
 	ackEliciting := c.handleFrames(now, dgram, packetType1RTT, appDataSpace, p.payload)
-	c.acks[appDataSpace].receive(now, appDataSpace, p.num, ackEliciting)
+	c.acks[appDataSpace].receive(now, appDataSpace, p.num, ackEliciting, dgram.ecn)
 	return len(buf)
 }
 
@@ -210,10 +210,14 @@ func (c *Conn) handleRetry(now time.Time, pkt []byte) {
 	}
 	c.retryToken = cloneBytes(p.token)
 	c.connIDState.handleRetryPacket(p.srcConnID)
+	c.keysInitial = initialKeys(p.srcConnID, c.side)
 	// We need to resend any data we've already sent in Initial packets.
 	// We must not reuse already sent packet numbers.
 	c.loss.discardPackets(initialSpace, c.log, c.handleAckOrLoss)
 	// TODO: Discard 0-RTT packets as well, once we support 0-RTT.
+	if c.testHooks != nil {
+		c.testHooks.init(false)
+	}
 }
 
 var errVersionNegotiation = errors.New("server does not support QUIC version 1")
@@ -422,17 +426,15 @@ func (c *Conn) handleFrames(now time.Time, dgram *datagram, ptype packetType, sp
 
 func (c *Conn) handleAckFrame(now time.Time, space numberSpace, payload []byte) int {
 	c.loss.receiveAckStart()
-	largest, ackDelay, n := consumeAckFrame(payload, func(rangeIndex int, start, end packetNumber) {
-		if end > c.loss.nextNumber(space) {
-			// Acknowledgement of a packet we never sent.
-			c.abort(now, localTransportError{
-				code:   errProtocolViolation,
-				reason: "acknowledgement for unsent packet",
-			})
+	largest, ackDelay, ecn, n := consumeAckFrame(payload, func(rangeIndex int, start, end packetNumber) {
+		if err := c.loss.receiveAckRange(now, space, rangeIndex, start, end, c.handleAckOrLoss); err != nil {
+			c.abort(now, err)
 			return
 		}
-		c.loss.receiveAckRange(now, space, rangeIndex, start, end, c.handleAckOrLoss)
 	})
+	// TODO: Make use of ECN feedback.
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-19.3.2
+	_ = ecn
 	// Prior to receiving the peer's transport parameters, we cannot
 	// interpret the ACK Delay field because we don't know the ack_delay_exponent
 	// to apply.
@@ -599,7 +601,7 @@ func (c *Conn) handleConnectionCloseApplicationFrame(now time.Time, payload []by
 	if n < 0 {
 		return -1
 	}
-	c.handlePeerConnectionClose(now, &ApplicationError{Code: code, Reason: reason})
+	c.handlePeerConnectionClose(now, &ConnectionCloseError{Code: code, Reason: reason})
 	return n
 }
 
@@ -621,8 +623,8 @@ func (c *Conn) handleHandshakeDoneFrame(now time.Time, space numberSpace, payloa
 
 var errStatelessReset = errors.New("received stateless reset")
 
-func (c *Conn) handleStatelessReset(now time.Time, resetToken statelessResetToken) (valid bool) {
-	if !c.connIDState.isValidStatelessResetToken(resetToken) {
+func (c *Conn) handleStatelessReset(now time.Time, resetToken statelessResetToken, peer netip.AddrPort) (valid bool) {
+	if !c.connIDState.isValidStatelessResetToken(resetToken, peer) {
 		return false
 	}
 	c.setFinalError(errStatelessReset)

@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -39,14 +37,22 @@ func (c *netPacketConn) LocalAddr() netip.AddrPort {
 	return c.localAddr
 }
 
-func (c *netPacketConn) Read(f func(*datagram)) {
+func (c *netPacketConn) LocalAddrFor(remote netip.AddrPort) (netip.AddrPort, error) {
+	if c.localAddr.Addr().IsUnspecified() {
+		// If this is the unspec address, we have no way to pick a better one.
+		return netip.AddrPort{}, nil
+	}
+	return c.localAddr, nil
+}
+
+func (c *netPacketConn) Read(f func(*datagram)) error {
 	for {
 		dgram := newDatagram()
 		n, peerAddr, err := c.c.ReadFrom(dgram.b)
 		if err != nil {
-			return
+			return err
 		}
-		dgram.peerAddr, err = addrPortFromAddr(peerAddr)
+		dgram.path.peer, err = addrPortFromAddr(peerAddr)
 		if err != nil {
 			continue
 		}
@@ -56,7 +62,7 @@ func (c *netPacketConn) Read(f func(*datagram)) {
 }
 
 func (c *netPacketConn) Write(dgram datagram) error {
-	_, err := c.c.WriteTo(dgram.b, net.UDPAddrFromAddrPort(dgram.peerAddr))
+	_, err := c.c.WriteTo(dgram.b, net.UDPAddrFromAddrPort(dgram.path.peer))
 	return err
 }
 

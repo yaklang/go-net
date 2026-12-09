@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -23,7 +21,7 @@ func newTestTLSConfig(side connSide) *tls.Config {
 		MinVersion: tls.VersionTLS13,
 		// Default key exchange mechanisms as of Go 1.23 minus X25519Kyber768Draft00,
 		// which bloats the client hello enough to spill into a second datagram.
-		// Tests were written with the assuption each flight in the handshake
+		// Tests were written with the assumption each flight in the handshake
 		// fits in one datagram, and it's simpler to keep that property.
 		CurvePreferences: []tls.CurveID{
 			tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521,
@@ -49,6 +47,14 @@ func newTestTLSConfigWithMoreDefaults(side connSide) *tls.Config {
 
 var testCert = func() tls.Certificate {
 	cert, err := tls.X509KeyPair(testcert.LocalhostCert, testcert.LocalhostKey)
+	if err != nil {
+		panic(err)
+	}
+	return cert
+}()
+
+var bigCert = func() tls.Certificate {
+	cert, err := tls.X509KeyPair(testcert.BigCert, testcert.BigKey)
 	if err != nil {
 		panic(err)
 	}

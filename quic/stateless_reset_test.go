@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -14,10 +12,14 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestStatelessResetClientSendsStatelessResetTokenTransportParameter(t *testing.T) {
+	synctest.Test(t, testStatelessResetClientSendsStatelessResetTokenTransportParameter)
+}
+func testStatelessResetClientSendsStatelessResetTokenTransportParameter(t *testing.T) {
 	// "[The stateless_reset_token] transport parameter MUST NOT be sent by a client [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-18.2-4.6.1
 	resetToken := testPeerStatelessResetToken(0)
@@ -57,12 +59,15 @@ func newDatagramForReset(cid []byte, size int, addr netip.AddrPort) *datagram {
 		dgram = append(dgram, byte(len(dgram))) // semi-random junk
 	}
 	return &datagram{
-		b:        dgram,
-		peerAddr: addr,
+		b:    dgram,
+		path: pathAddrs{peer: addr},
 	}
 }
 
 func TestStatelessResetSentSizes(t *testing.T) {
+	synctest.Test(t, testStatelessResetSentSizes)
+}
+func testStatelessResetSentSizes(t *testing.T) {
 	config := &Config{
 		TLSConfig:         newTestTLSConfig(serverSide),
 		StatelessResetKey: testStatelessResetKey,
@@ -128,6 +133,9 @@ func TestStatelessResetSentSizes(t *testing.T) {
 }
 
 func TestStatelessResetSuccessfulNewConnectionID(t *testing.T) {
+	synctest.Test(t, testStatelessResetSuccessfulNewConnectionID)
+}
+func testStatelessResetSuccessfulNewConnectionID(t *testing.T) {
 	// "[...] Stateless Reset Token field values from [...] NEW_CONNECTION_ID frames [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1-1
 	qr := &qlogRecord{}
@@ -150,14 +158,15 @@ func TestStatelessResetSuccessfulNewConnectionID(t *testing.T) {
 	resetToken := testPeerStatelessResetToken(1) // provided during handshake
 	dgram := append(make([]byte, 100), resetToken[:]...)
 	tc.endpoint.write(&datagram{
-		b: dgram,
+		b:    dgram,
+		path: tc.path,
 	})
 
 	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, errStatelessReset) {
 		t.Errorf("conn.Wait() = %v, want errStatelessReset", err)
 	}
 	tc.wantIdle("closed connection is idle in draining")
-	tc.advance(1 * time.Second) // long enough to exit the draining state
+	time.Sleep(1 * time.Second) // long enough to exit the draining state
 	tc.wantIdle("closed connection is idle after draining")
 
 	qr.wantEvents(t, jsonEvent{
@@ -169,6 +178,9 @@ func TestStatelessResetSuccessfulNewConnectionID(t *testing.T) {
 }
 
 func TestStatelessResetSuccessfulTransportParameter(t *testing.T) {
+	synctest.Test(t, testStatelessResetSuccessfulTransportParameter)
+}
+func testStatelessResetSuccessfulTransportParameter(t *testing.T) {
 	// "[...] Stateless Reset Token field values from [...]
 	// the server's transport parameters [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1-1
@@ -180,7 +192,8 @@ func TestStatelessResetSuccessfulTransportParameter(t *testing.T) {
 
 	dgram := append(make([]byte, 100), resetToken[:]...)
 	tc.endpoint.write(&datagram{
-		b: dgram,
+		b:    dgram,
+		path: tc.path,
 	})
 
 	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, errStatelessReset) {
@@ -231,7 +244,7 @@ func TestStatelessResetSuccessfulPrefix(t *testing.T) {
 		}, testLocalConnID(0)...),
 		size: 100,
 	}} {
-		t.Run(test.name, func(t *testing.T) {
+		synctestSubtest(t, test.name, func(t *testing.T) {
 			resetToken := testPeerStatelessResetToken(0)
 			tc := newTestConn(t, clientSide, func(p *transportParameters) {
 				p.statelessResetToken = resetToken[:]
@@ -244,7 +257,8 @@ func TestStatelessResetSuccessfulPrefix(t *testing.T) {
 			}
 			dgram = append(dgram, resetToken[:]...)
 			tc.endpoint.write(&datagram{
-				b: dgram,
+				b:    dgram,
+				path: tc.path,
 			})
 			if err := tc.conn.Wait(canceledContext()); !errors.Is(err, errStatelessReset) {
 				t.Errorf("conn.Wait() = %v, want errStatelessReset", err)
@@ -254,6 +268,9 @@ func TestStatelessResetSuccessfulPrefix(t *testing.T) {
 }
 
 func TestStatelessResetRetiredConnID(t *testing.T) {
+	synctest.Test(t, testStatelessResetRetiredConnID)
+}
+func testStatelessResetRetiredConnID(t *testing.T) {
 	// "An endpoint MUST NOT check for any stateless reset tokens [...]
 	// for connection IDs that have been retired."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1-3
@@ -279,10 +296,106 @@ func TestStatelessResetRetiredConnID(t *testing.T) {
 	// Receive a stateless reset for connection ID 0.
 	dgram := append(make([]byte, 100), resetToken[:]...)
 	tc.endpoint.write(&datagram{
-		b: dgram,
+		b:    dgram,
+		path: tc.path,
 	})
 
 	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, context.Canceled) {
 		t.Errorf("conn.Wait() = %v, want connection to be alive", err)
 	}
+}
+
+func TestStatelessResetUnusedConnID(t *testing.T) {
+	synctest.Test(t, testStatelessResetUnusedConnID)
+}
+func testStatelessResetUnusedConnID(t *testing.T) {
+	// "An endpoint MUST NOT check for any stateless reset tokens
+	// associated with connection IDs it has not used [...]"
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3.1-3
+	tc := newTestConn(t, clientSide)
+	tc.handshake()
+	tc.ignoreFrame(frameTypeAck)
+
+	// We receive connection ID 2.
+	resetToken := testPeerStatelessResetToken(2)
+	tc.writeFrames(packetType1RTT,
+		debugFrameNewConnectionID{
+			seq:    2,
+			token:  resetToken,
+			connID: testPeerConnID(2),
+		})
+
+	// Receive a stateless reset for unused connection ID 2.
+	dgram := append(make([]byte, 100), resetToken[:]...)
+	tc.endpoint.write(&datagram{
+		b:    dgram,
+		path: tc.path,
+	})
+
+	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, context.Canceled) {
+		t.Errorf("conn.Wait() = %v, want connection to be alive", err)
+	}
+}
+
+func TestStatelessResetWrongPath(t *testing.T) {
+	synctest.Test(t, testStatelessResetWrongPath)
+}
+func testStatelessResetWrongPath(t *testing.T) {
+	// "[...] all stateless reset tokens associated with
+	// the remote address on which the datagram was received."
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3.1-1
+	resetToken := testPeerStatelessResetToken(0)
+	tc := newTestConn(t, clientSide, func(p *transportParameters) {
+		p.statelessResetToken = resetToken[:]
+	})
+	tc.handshake()
+	tc.ignoreFrame(frameTypeAck)
+
+	// Receive a stateless reset for connection ID 0, but on the wrong path.
+	dgram := append(make([]byte, 100), resetToken[:]...)
+	tc.endpoint.write(&datagram{
+		b:    dgram,
+		path: tc.newPeerPath(),
+	})
+	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, context.Canceled) {
+		t.Errorf("conn.Wait() = %v, want connection to be alive", err)
+	}
+
+	// Same reset on the correct path closes the connection.
+	tc.endpoint.write(&datagram{
+		b:    dgram,
+		path: tc.path,
+	})
+	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, errStatelessReset) {
+		t.Errorf("conn.Wait() = %v, want errStatelessReset", err)
+	}
+	tc.wantIdle("closed connection is idle")
+}
+
+func TestStatelessResetZeroLengthDCID(t *testing.T) {
+	synctest.Test(t, testStatelessResetZeroLengthDCID)
+}
+func testStatelessResetZeroLengthDCID(t *testing.T) {
+	// "[...] all stateless reset tokens associated with
+	// the remote address on which the datagram was received."
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3.1-1
+	resetToken := testPeerStatelessResetToken(0)
+	tc := newTestConn(t, clientSide, func(p *transportParameters) {
+		p.initialSrcConnID = []byte{}
+		p.statelessResetToken = resetToken[:]
+	})
+	tc.peerConnID = []byte{}
+	tc.uncheckedHandshake()
+	tc.ignoreFrame(frameTypeAck)
+
+	// Receive a stateless reset for connection ID 0 on an unknown path.
+	dgram := append(make([]byte, 100), resetToken[:]...)
+	tc.endpoint.write(&datagram{
+		b:    dgram,
+		path: tc.newPeerPath(),
+	})
+	if err := tc.conn.Wait(canceledContext()); !errors.Is(err, errStatelessReset) {
+		t.Errorf("conn.Wait() = %v, want errStatelessReset", err)
+	}
+	tc.wantIdle("closed connection is idle")
 }

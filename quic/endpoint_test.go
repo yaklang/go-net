@@ -2,26 +2,31 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
-	"runtime"
+	"slices"
+	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"golang.org/x/net/quic/qlog"
 )
 
 func TestConnect(t *testing.T) {
 	newLocalConnPair(t, &Config{}, &Config{})
+}
+
+func TestConnectRetry(t *testing.T) {
+	newLocalConnPair(t, &Config{RequireAddressValidation: true}, &Config{})
 }
 
 func TestConnectDefaultTLSConfig(t *testing.T) {
@@ -31,7 +36,7 @@ func TestConnectDefaultTLSConfig(t *testing.T) {
 }
 
 func TestStreamTransfer(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	cli, srv := newLocalConnPair(t, &Config{}, &Config{})
 	data := makeTestData(1 << 20)
 
@@ -69,13 +74,114 @@ func TestStreamTransfer(t *testing.T) {
 	}
 }
 
-func newLocalConnPair(t testing.TB, conf1, conf2 *Config) (clientConn, serverConn *Conn) {
-	switch runtime.GOOS {
-	case "plan9":
-		t.Skipf("ReadMsgUDP not supported on %s", runtime.GOOS)
+func TestStreamCloseWhileWriting(t *testing.T) {
+	ctx := t.Context()
+	cli, srv := newLocalConnPair(t, &Config{}, &Config{})
+	streamc := make(chan *Stream, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		recv, err := srv.AcceptStream(ctx)
+		if err != nil {
+			t.Errorf("AcceptStream: %v", err)
+			return
+		}
+		io.Copy(io.Discard, recv)
+	})
+	wg.Go(func() {
+		send, err := cli.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatalf("NewStream: %v", err)
+		}
+		streamc <- send
+		for {
+			_, err := send.Write([]byte{0})
+			if err != nil {
+				break
+			}
+		}
+	})
+	wg.Go(func() {
+		send := <-streamc
+		send.Close()
+	})
+	wg.Wait()
+}
+
+func TestStreamCloseWhileReading(t *testing.T) {
+	ctx := t.Context()
+	cli, srv := newLocalConnPair(t, &Config{}, &Config{})
+	streamc := make(chan *Stream, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		recv, err := srv.AcceptStream(ctx)
+		if err != nil {
+			t.Errorf("AcceptStream: %v", err)
+			return
+		}
+		streamc <- recv
+		io.Copy(io.Discard, recv)
+	})
+	wg.Go(func() {
+		send, err := cli.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatalf("NewStream: %v", err)
+		}
+		for {
+			_, err := send.Write([]byte{0})
+			if err != nil {
+				break
+			}
+		}
+	})
+	wg.Go(func() {
+		recv := <-streamc
+		recv.Close()
+	})
+	wg.Wait()
+}
+
+func TestEndpointClosePacketConn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newTestEndpoint(t, nil)
+
+		// Close the endpoint's PacketConn.
+		udpConn := (*testEndpointUDPConn)(e)
+		udpConn.Close()
+
+		if _, err := e.e.Accept(t.Context()); err == nil {
+			t.Errorf("Accept succeeded; want error")
+		}
+	})
+}
+
+func TestEndpointCloseCanceledContext(t *testing.T) {
+	for _, closePacketConn := range []bool{false, true} {
+		name := "packet conn open"
+		if closePacketConn {
+			name = "packet conn closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			cli, _ := newLocalConnPair(t, &Config{}, &Config{})
+			if closePacketConn {
+				cli.endpoint.packetConn.Close()
+			}
+			// Closing an endpoint with a canceled context terminates connections
+			// immediately, without waiting for peer acknowledgement. However, it
+			// should still wait until the endpoint is actually closed before
+			// returning.
+			if err := cli.endpoint.Close(canceledContext()); !errors.Is(err, context.Canceled) {
+				t.Errorf("Endpoint.Close(canceledContext()) = %v, want %v", err, context.Canceled)
+			}
+			if err := cli.Wait(canceledContext()); !errors.Is(err, errConnClosed) {
+				t.Errorf("Conn.Wait(canceledContext()) = %v, want %v", err, errConnClosed)
+			}
+		})
 	}
+}
+
+func newLocalConnPair(t testing.TB, conf1, conf2 *Config) (clientConn, serverConn *Conn) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	e1 := newLocalEndpoint(t, serverSide, conf1)
 	e2 := newLocalEndpoint(t, clientSide, conf2)
 	conf2 = makeTestConfig(conf2, clientSide)
@@ -124,25 +230,30 @@ func makeTestConfig(conf *Config, side connSide) *Config {
 type testEndpoint struct {
 	t                     *testing.T
 	e                     *Endpoint
-	now                   time.Time
+	localAddr             netip.AddrPort
+	nextAddr              netip.Addr
+	closeOnce             sync.Once
 	recvc                 chan *datagram
 	idlec                 chan struct{}
 	conns                 map[*Conn]*testConn
 	acceptQueue           []*testConn
 	configTransportParams []func(*transportParameters)
 	configTestConn        []func(*testConn)
-	sentDatagrams         [][]byte
 	peerTLSConn           *tls.QUICConn
 	lastInitialDstConnID  []byte // for parsing Retry packets
+
+	sentDatagramsMu sync.Mutex
+	sentDatagrams   []*datagram
 }
 
 func newTestEndpoint(t *testing.T, config *Config) *testEndpoint {
 	te := &testEndpoint{
-		t:     t,
-		now:   time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC),
-		recvc: make(chan *datagram),
-		idlec: make(chan struct{}),
-		conns: make(map[*Conn]*testConn),
+		t:         t,
+		recvc:     make(chan *datagram),
+		idlec:     make(chan struct{}),
+		conns:     make(map[*Conn]*testConn),
+		localAddr: testServerAddr,
+		nextAddr:  testOffPathAddr,
 	}
 	var err error
 	te.e, err = newEndpoint((*testEndpointUDPConn)(te), config, (*testEndpointHooks)(te))
@@ -157,16 +268,6 @@ func (te *testEndpoint) cleanup() {
 	te.e.Close(canceledContext())
 }
 
-func (te *testEndpoint) wait() {
-	select {
-	case te.idlec <- struct{}{}:
-	case <-te.e.closec:
-	}
-	for _, tc := range te.conns {
-		tc.wait()
-	}
-}
-
 // accept returns a server connection from the endpoint.
 // Unlike Endpoint.Accept, connections are available as soon as they are created.
 func (te *testEndpoint) accept() *testConn {
@@ -179,14 +280,32 @@ func (te *testEndpoint) accept() *testConn {
 }
 
 func (te *testEndpoint) write(d *datagram) {
+	if d.path == (pathAddrs{}) {
+		d.path = pathAddrs{local: te.localAddr, peer: testClientAddr}
+	}
 	te.recvc <- d
-	te.wait()
+	synctest.Wait()
 }
 
-var testClientAddr = netip.MustParseAddrPort("10.0.0.1:8000")
+var (
+	testServerAddr  = netip.MustParseAddrPort("10.0.0.1:443")
+	testClientAddr  = netip.MustParseAddrPort("10.0.0.2:999")
+	testOffPathAddr = netip.MustParseAddr("10.0.10.0")
+
+	defaultEndpointPath = pathAddrs{local: testServerAddr, peer: testClientAddr}
+)
+
+// newAddr returns a unique address.
+func (te *testEndpoint) newAddr() netip.Addr {
+	te.nextAddr = te.nextAddr.Next()
+	return te.nextAddr
+}
 
 func (te *testEndpoint) writeDatagram(d *testDatagram) {
 	te.t.Helper()
+	if d.path == (pathAddrs{}) {
+		te.t.Fatal("writeDatagram with no path")
+	}
 	logDatagram(te.t, "<- endpoint under test receives", d)
 	var buf []byte
 	for _, p := range d.packets {
@@ -210,8 +329,8 @@ func (te *testEndpoint) writeDatagram(d *testDatagram) {
 		buf = append(buf, 0)
 	}
 	te.write(&datagram{
-		b:        buf,
-		peerAddr: d.addr,
+		b:    buf,
+		path: d.path,
 	})
 }
 
@@ -239,7 +358,20 @@ func (te *testEndpoint) connForSource(srcConnID []byte) *testConn {
 
 func (te *testEndpoint) read() []byte {
 	te.t.Helper()
-	te.wait()
+	d := te.readdgram()
+	if d == nil {
+		return nil
+	}
+	return d.b
+}
+
+// readdgram is not a good name, but read and readDatagram were taken and I'm not ready to
+// refactor all the callers yet.
+func (te *testEndpoint) readdgram() *datagram {
+	te.t.Helper()
+	synctest.Wait()
+	te.sentDatagramsMu.Lock()
+	defer te.sentDatagramsMu.Unlock()
 	if len(te.sentDatagrams) == 0 {
 		return nil
 	}
@@ -250,13 +382,14 @@ func (te *testEndpoint) read() []byte {
 
 func (te *testEndpoint) readDatagram() *testDatagram {
 	te.t.Helper()
-	buf := te.read()
-	if buf == nil {
+	dgram := te.readdgram()
+	if dgram == nil {
 		return nil
 	}
-	p, _ := parseGenericLongHeaderPacket(buf)
+	p, _ := parseGenericLongHeaderPacket(dgram.b)
 	tc := te.connForSource(p.dstConnID)
-	d := parseTestDatagram(te.t, te, tc, buf)
+	d := parseTestDatagram(te.t, te, tc, dgram.b)
+	d.path = dgram.path
 	logDatagram(te.t, "-> endpoint under test sends", d)
 	return d
 }
@@ -277,36 +410,12 @@ func (te *testEndpoint) wantIdle(expectation string) {
 	}
 }
 
-// advance causes time to pass.
-func (te *testEndpoint) advance(d time.Duration) {
-	te.t.Helper()
-	te.advanceTo(te.now.Add(d))
-}
-
-// advanceTo sets the current time.
-func (te *testEndpoint) advanceTo(now time.Time) {
-	te.t.Helper()
-	if te.now.After(now) {
-		te.t.Fatalf("time moved backwards: %v -> %v", te.now, now)
-	}
-	te.now = now
-	for _, tc := range te.conns {
-		if !tc.timer.After(te.now) {
-			tc.conn.sendMsg(timerEvent{})
-			tc.wait()
-		}
-	}
-}
-
 // testEndpointHooks implements endpointTestHooks.
 type testEndpointHooks testEndpoint
 
-func (te *testEndpointHooks) timeNow() time.Time {
-	return te.now
-}
-
-func (te *testEndpointHooks) newConn(c *Conn) {
-	tc := newTestConnForConn(te.t, (*testEndpoint)(te), c)
+func (te *testEndpointHooks) newConn(c *Conn, cids newServerConnIDs) {
+	tc := newTestConnForConn(te.t, (*testEndpoint)(te), c, cids)
+	tc.path = pathAddrs{local: te.localAddr, peer: c.path.peer}
 	te.conns[c] = tc
 }
 
@@ -314,20 +423,26 @@ func (te *testEndpointHooks) newConn(c *Conn) {
 type testEndpointUDPConn testEndpoint
 
 func (te *testEndpointUDPConn) Close() error {
-	close(te.recvc)
+	te.closeOnce.Do(func() {
+		close(te.recvc)
+	})
 	return nil
 }
 
 func (te *testEndpointUDPConn) LocalAddr() netip.AddrPort {
-	return netip.MustParseAddrPort("127.0.0.1:443")
+	return te.localAddr
 }
 
-func (te *testEndpointUDPConn) Read(f func(*datagram)) {
+func (te *testEndpointUDPConn) LocalAddrFor(remote netip.AddrPort) (netip.AddrPort, error) {
+	return te.localAddr, nil
+}
+
+func (te *testEndpointUDPConn) Read(f func(*datagram)) error {
 	for {
 		select {
 		case d, ok := <-te.recvc:
 			if !ok {
-				return
+				return net.ErrClosed
 			}
 			f(d)
 		case <-te.idlec:
@@ -336,6 +451,13 @@ func (te *testEndpointUDPConn) Read(f func(*datagram)) {
 }
 
 func (te *testEndpointUDPConn) Write(dgram datagram) error {
-	te.sentDatagrams = append(te.sentDatagrams, append([]byte(nil), dgram.b...))
+	te.sentDatagramsMu.Lock()
+	defer te.sentDatagramsMu.Unlock()
+	dgram.b = slices.Clone(dgram.b)
+	if !dgram.path.local.IsValid() {
+		// Sender didn't set a local address to send from, so set it here.
+		dgram.path.local = te.localAddr
+	}
+	te.sentDatagrams = append(te.sentDatagrams, &dgram)
 	return nil
 }

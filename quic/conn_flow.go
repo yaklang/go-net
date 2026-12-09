@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -19,7 +17,7 @@ import (
 //   - bytes read by the user
 //   - bytes received from the peer
 //   - limit sent to the peer in a MAX_DATA frame
-//   - potential new limit to sent to the peer
+//   - potential new limit to send to the peer
 //
 // We maintain a flow control window, so as bytes are read by the user
 // the potential limit is extended correspondingly.
@@ -109,7 +107,7 @@ func (c *Conn) appendMaxDataFrame(w *packetWriter, pnum packetNumber, pto bool) 
 		if !w.appendMaxDataFrame(c.streams.inflow.newLimit) {
 			return false
 		}
-		c.streams.inflow.sentLimit += c.streams.inflow.newLimit
+		c.streams.inflow.sentLimit = c.streams.inflow.newLimit
 		c.streams.inflow.sent.setSent(pnum)
 	}
 	return true

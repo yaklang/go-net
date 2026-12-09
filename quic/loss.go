@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -46,9 +44,6 @@ type lossState struct {
 	// The limit is always disabled for clients, and for servers after the
 	// peer's address is validated.
 	//
-	// Anti-amplification is per-address; this will need to change if/when we
-	// support address migration.
-	//
 	// https://www.rfc-editor.org/rfc/rfc9000#section-8-2
 	antiAmplificationLimit int
 
@@ -58,6 +53,8 @@ type lossState struct {
 	rtt   rttState
 	pacer pacerState
 	cc    *ccReno
+
+	appDataEpoch packetNumber
 
 	// Per-space loss detection state.
 	spaces [numberSpaceCount]struct {
@@ -79,9 +76,7 @@ func (c *lossState) init(side connSide, maxDatagramSize int, now time.Time) {
 		// Clients don't have an anti-amplification limit.
 		c.antiAmplificationLimit = antiAmplificationUnlimited
 	}
-	c.rtt.init()
-	c.cc = newReno(maxDatagramSize)
-	c.pacer.init(now, c.cc.congestionWindow, timerGranularity)
+	c.reset(now, maxDatagramSize)
 
 	// Peer's assumed max_ack_delay, prior to receiving transport parameters.
 	// https://www.rfc-editor.org/rfc/rfc9000#section-18.2
@@ -91,6 +86,41 @@ func (c *lossState) init(side connSide, maxDatagramSize int, now time.Time) {
 		c.spaces[space].maxAcked = -1
 		c.spaces[space].lastAckEliciting = -1
 	}
+}
+
+// reset resets loss state when the active path changes.
+//
+// The congestion controller and RTT estimator are reset:
+// https://www.rfc-editor.org/rfc/rfc9000.html#section-9.4
+//
+// reset must not be called until after the handshake is confirmed:
+// https://www.rfc-editor.org/rfc/rfc9000.html#section-9-2
+func (c *lossState) reset(now time.Time, maxDatagramSize int) {
+	// Reset congestion controller.
+	c.cc = newReno(maxDatagramSize)
+	// Reset RTT estimator.
+	c.rtt.init()
+	// Reset pacer.
+	c.pacer.init(now, c.cc.congestionWindow, timerGranularity)
+	// Reset PTO timer and backoff.
+	c.ptoBackoffCount = 0
+	c.ptoExpired = false
+	c.scheduleTimer(now)
+	// Mark previously-sent packets as not contributing to congestion control.
+	c.appDataEpoch = c.spaces[appDataSpace].nextNum
+	// Note: We don't reset the anti-amplification limit,
+	// because a server never switches to a new path without validating it
+	// (and therefore disabling the limit).
+}
+
+// isCC reports whether a packet contributes to congestion control and RTT estimation.
+// Packets sent on paths other than the current path (either probes of a future path
+// or ones sent on a path no longer in use) do not.
+func (c *lossState) isCC(sent *sentPacket) bool {
+	// We don't bother checking the number space here:
+	// Path migration cannot occur until after the handshake is confirmed,
+	// and confirming the handshake discards keys for everything but the app data space.
+	return sent.num >= c.appDataEpoch && !sent.offPath
 }
 
 // setMaxAckDelay sets the max_ack_delay transport parameter received from the peer.
@@ -180,10 +210,25 @@ func (c *lossState) nextNumber(space numberSpace) packetNumber {
 	return c.spaces[space].nextNum
 }
 
+// skipNumber skips a packet number as a defense against optimistic ACK attacks.
+func (c *lossState) skipNumber(now time.Time, space numberSpace) {
+	sent := newSentPacket()
+	sent.num = c.spaces[space].nextNum
+	sent.time = now
+	sent.state = sentPacketUnsent
+	c.spaces[space].add(sent)
+}
+
 // packetSent records a sent packet.
 func (c *lossState) packetSent(now time.Time, log *slog.Logger, space numberSpace, sent *sentPacket) {
 	sent.time = now
 	c.spaces[space].add(sent)
+	if !c.isCC(sent) {
+		// None of what follows applies to an off-path probing packet:
+		// Anti-amplification limits, PTO timers, pacing, bytes in flight, etc.
+		// are all per-path.
+		return
+	}
 	size := sent.size
 	if c.antiAmplificationLimit != antiAmplificationUnlimited {
 		c.antiAmplificationLimit = max(0, c.antiAmplificationLimit-size)
@@ -232,42 +277,55 @@ func (c *lossState) receiveAckStart() {
 
 // receiveAckRange processes a range within an ACK frame.
 // The ackf function is called for each newly-acknowledged packet.
-func (c *lossState) receiveAckRange(now time.Time, space numberSpace, rangeIndex int, start, end packetNumber, ackf func(numberSpace, *sentPacket, packetFate)) {
+func (c *lossState) receiveAckRange(now time.Time, space numberSpace, rangeIndex int, start, end packetNumber, ackf func(numberSpace, *sentPacket, packetFate)) error {
 	// Limit our range to the intersection of the ACK range and
 	// the in-flight packets we have state for.
 	if s := c.spaces[space].start(); start < s {
 		start = s
 	}
 	if e := c.spaces[space].end(); end > e {
-		end = e
+		return localTransportError{
+			code:   errProtocolViolation,
+			reason: "acknowledgement for unsent packet",
+		}
 	}
 	if start >= end {
-		return
+		return nil
 	}
 	if rangeIndex == 0 {
 		// If the latest packet in the ACK frame is newly-acked,
 		// record the RTT in c.ackFrameRTT.
+		// https://www.rfc-editor.org/rfc/rfc9002.html#section-5.1-5
 		sent := c.spaces[space].num(end - 1)
-		if !sent.acked {
+		if sent.state == sentPacketSent && c.isCC(sent) {
 			c.ackFrameRTT = max(0, now.Sub(sent.time))
 		}
 	}
 	for pnum := start; pnum < end; pnum++ {
 		sent := c.spaces[space].num(pnum)
-		if sent.acked || sent.lost {
+		if sent.state == sentPacketUnsent {
+			return localTransportError{
+				code:   errProtocolViolation,
+				reason: "acknowledgement for unsent packet",
+			}
+		}
+		if sent.state != sentPacketSent {
 			continue
 		}
 		// This is a newly-acknowledged packet.
 		if pnum > c.spaces[space].maxAcked {
 			c.spaces[space].maxAcked = pnum
 		}
-		sent.acked = true
-		c.cc.packetAcked(now, sent)
+		sent.state = sentPacketAcked
 		ackf(space, sent, packetAcked)
-		if sent.ackEliciting {
-			c.ackFrameContainsAckEliciting = true
+		if c.isCC(sent) {
+			c.cc.packetAcked(now, sent)
+			if sent.ackEliciting {
+				c.ackFrameContainsAckEliciting = true
+			}
 		}
 	}
+	return nil
 }
 
 // receiveAckEnd finishes processing an ack frame.
@@ -317,9 +375,16 @@ func (c *lossState) receiveAckEnd(now time.Time, log *slog.Logger, space numberS
 func (c *lossState) discardPackets(space numberSpace, log *slog.Logger, lossf func(numberSpace, *sentPacket, packetFate)) {
 	for i := 0; i < c.spaces[space].size; i++ {
 		sent := c.spaces[space].nth(i)
-		sent.lost = true
-		c.cc.packetDiscarded(sent)
+		if sent.state != sentPacketSent {
+			// This should not be possible, since we only discard packets
+			// in spaces which have never received an ack, but check anyway.
+			continue
+		}
+		sent.state = sentPacketLost
 		lossf(numberSpace(space), sent, packetLost)
+		if c.isCC(sent) {
+			c.cc.packetDiscarded(sent)
+		}
 	}
 	c.spaces[space].clean()
 	if logEnabled(log, QLogLevelPacket) {
@@ -332,6 +397,9 @@ func (c *lossState) discardKeys(now time.Time, log *slog.Logger, space numberSpa
 	// https://www.rfc-editor.org/rfc/rfc9002.html#section-6.4
 	for i := 0; i < c.spaces[space].size; i++ {
 		sent := c.spaces[space].nth(i)
+		if sent.state != sentPacketSent || !c.isCC(sent) {
+			continue
+		}
 		c.cc.packetDiscarded(sent)
 	}
 	c.spaces[space].discard()
@@ -353,10 +421,10 @@ func (c *lossState) detectLoss(now time.Time, lossf func(numberSpace, *sentPacke
 	const lossThreshold = 3
 
 	lossTime := now.Add(-c.lossDuration())
-	for space := numberSpace(0); space < numberSpaceCount; space++ {
+	for space := range numberSpaceCount {
 		for i := 0; i < c.spaces[space].size; i++ {
 			sent := c.spaces[space].nth(i)
-			if sent.lost || sent.acked {
+			if sent.state != sentPacketSent {
 				continue
 			}
 			// RFC 9002 Section 6.1 states that a packet is only declared lost if it
@@ -372,13 +440,13 @@ func (c *lossState) detectLoss(now time.Time, lossf func(numberSpace, *sentPacke
 			case sent.num <= c.spaces[space].maxAcked && !sent.time.After(lossTime):
 				// Time threshold
 				// https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1.2
-				sent.lost = true
+				sent.state = sentPacketLost
 				lossf(space, sent, packetLost)
-				if sent.inFlight {
+				if sent.inFlight && c.isCC(sent) {
 					c.cc.packetLost(now, space, sent, &c.rtt)
 				}
 			}
-			if !sent.lost {
+			if sent.state != sentPacketLost {
 				break
 			}
 		}
@@ -404,7 +472,7 @@ func (c *lossState) scheduleTimer(now time.Time) {
 	// and takes precedence over the PTO timer.
 	// https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1.2
 	var oldestPotentiallyLost time.Time
-	for space := numberSpace(0); space < numberSpaceCount; space++ {
+	for space := range numberSpaceCount {
 		if c.spaces[space].size > 0 && c.spaces[space].start() <= c.spaces[space].maxAcked {
 			firstTime := c.spaces[space].nth(0).time
 			if oldestPotentiallyLost.IsZero() || firstTime.Before(oldestPotentiallyLost) {

@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -13,9 +11,13 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 )
 
 func TestConnIDClientHandshake(t *testing.T) {
+	synctest.Test(t, testConnIDClientHandshake)
+}
+func testConnIDClientHandshake(t *testing.T) {
 	tc := newTestConn(t, clientSide)
 	// On initialization, the client chooses local and remote IDs.
 	//
@@ -24,7 +26,7 @@ func TestConnIDClientHandshake(t *testing.T) {
 	if got, want := tc.conn.connIDState.srcConnID(), testLocalConnID(0); !bytes.Equal(got, want) {
 		t.Errorf("after initialization: srcConnID = %x, want %x", got, want)
 	}
-	dstConnID, _ := tc.conn.connIDState.dstConnID()
+	dstConnID, _ := tc.conn.connIDState.dstConnIDForPath(tc.conn.path)
 	if got, want := dstConnID, testLocalConnID(-1); !bytes.Equal(got, want) {
 		t.Errorf("after initialization: dstConnID = %x, want %x", got, want)
 	}
@@ -35,7 +37,7 @@ func TestConnIDClientHandshake(t *testing.T) {
 		debugFrameCrypto{
 			data: tc.cryptoDataIn[tls.QUICEncryptionLevelInitial],
 		})
-	dstConnID, _ = tc.conn.connIDState.dstConnID()
+	dstConnID, _ = tc.conn.connIDState.dstConnIDForPath(tc.conn.path)
 	if got, want := dstConnID, testPeerConnID(0); !bytes.Equal(got, want) {
 		t.Errorf("after receiving Initial: dstConnID = %x, want %x", got, want)
 	}
@@ -52,6 +54,7 @@ func TestConnIDClientHandshake(t *testing.T) {
 			cid: testPeerConnID(0),
 			seq: 0,
 		},
+		path: tc.path,
 	}}
 	if got := tc.conn.connIDState.remote; !remoteConnIDListEqual(got, wantRemote) {
 		t.Errorf("remote ids: %v, want %v", fmtRemoteConnIDList(got), fmtRemoteConnIDList(wantRemote))
@@ -59,6 +62,9 @@ func TestConnIDClientHandshake(t *testing.T) {
 }
 
 func TestConnIDServerHandshake(t *testing.T) {
+	synctest.Test(t, testConnIDServerHandshake)
+}
+func testConnIDServerHandshake(t *testing.T) {
 	tc := newTestConn(t, serverSide)
 	// On initialization, the server is provided with the client-chosen
 	// transient connection ID, and allocates an ID of its own.
@@ -70,7 +76,7 @@ func TestConnIDServerHandshake(t *testing.T) {
 	if got, want := tc.conn.connIDState.srcConnID(), testLocalConnID(0); !bytes.Equal(got, want) {
 		t.Errorf("after initClient: srcConnID = %q, want %q", got, want)
 	}
-	dstConnID, _ := tc.conn.connIDState.dstConnID()
+	dstConnID, _ := tc.conn.connIDState.dstConnIDForPath(tc.conn.path)
 	if got, want := dstConnID, testPeerConnID(0); !bytes.Equal(got, want) {
 		t.Errorf("after initClient: dstConnID = %q, want %q", got, want)
 	}
@@ -100,6 +106,7 @@ func TestConnIDServerHandshake(t *testing.T) {
 			cid: testPeerConnID(0),
 			seq: 0,
 		},
+		path: tc.path,
 	}}
 	if got := tc.conn.connIDState.remote; !remoteConnIDListEqual(got, wantRemote) {
 		t.Errorf("remote ids: %v, want %v", fmtRemoteConnIDList(got), fmtRemoteConnIDList(wantRemote))
@@ -152,6 +159,9 @@ func remoteConnIDListEqual(a, b []remoteConnID) bool {
 		if a[i].resetToken != b[i].resetToken {
 			return false
 		}
+		if a[i].path != b[i].path {
+			return false
+		}
 	}
 	return true
 }
@@ -167,7 +177,7 @@ func fmtConnIDList(s []connID) string {
 func fmtRemoteConnIDList(s []remoteConnID) string {
 	var strs []string
 	for _, cid := range s {
-		strs = append(strs, fmt.Sprintf("[seq:%v cid:{%x} token:{%x}]", cid.seq, cid.cid, cid.resetToken))
+		strs = append(strs, fmt.Sprintf("[seq:%v cid:{%x} token:{%x} path:%v]", cid.seq, cid.cid, cid.resetToken, cid.path))
 	}
 	return "{" + strings.Join(strs, " ") + "}"
 }
@@ -180,6 +190,9 @@ func TestNewRandomConnID(t *testing.T) {
 }
 
 func TestConnIDPeerRequestsManyIDs(t *testing.T) {
+	synctest.Test(t, testConnIDPeerRequestsManyIDs)
+}
+func testConnIDPeerRequestsManyIDs(t *testing.T) {
 	// "An endpoint SHOULD ensure that its peer has a sufficient number
 	// of available and unused connection IDs."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.1-4
@@ -222,24 +235,35 @@ func TestConnIDPeerRequestsManyIDs(t *testing.T) {
 }
 
 func TestConnIDPeerProvidesTooManyIDs(t *testing.T) {
+	synctest.Test(t, testConnIDPeerProvidesTooManyIDs)
+}
+func testConnIDPeerProvidesTooManyIDs(t *testing.T) {
 	// "An endpoint MUST NOT provide more connection IDs than the peer's limit."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.1-4
 	tc := newTestConn(t, serverSide)
 	tc.handshake()
 	tc.ignoreFrame(frameTypeAck)
 
-	tc.writeFrames(packetType1RTT,
-		debugFrameNewConnectionID{
-			seq:    2,
-			connID: testLocalConnID(2),
-		})
-	tc.wantFrame("peer provided 3 connection IDs, our limit is 2",
+	seq := int64(2)
+	for seq <= activeConnIDLimit {
+		tc.wantIdle("within limit, no error")
+		tc.writeFrames(packetType1RTT,
+			debugFrameNewConnectionID{
+				seq:    seq,
+				connID: testLocalConnID(seq),
+			})
+		seq++
+	}
+	tc.wantFrame("peer provided more connection IDs than our limit",
 		packetType1RTT, debugFrameConnectionCloseTransport{
 			code: errConnectionIDLimit,
 		})
 }
 
 func TestConnIDPeerTemporarilyExceedsActiveConnIDLimit(t *testing.T) {
+	synctest.Test(t, testConnIDPeerTemporarilyExceedsActiveConnIDLimit)
+}
+func testConnIDPeerTemporarilyExceedsActiveConnIDLimit(t *testing.T) {
 	// "An endpoint MAY send connection IDs that temporarily exceed a peer's limit
 	// if the NEW_CONNECTION_ID frame also requires the retirement of any excess [...]"
 	// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.1-4
@@ -274,7 +298,7 @@ func TestConnIDPeerRetiresConnID(t *testing.T) {
 		clientSide,
 		serverSide,
 	} {
-		t.Run(side.String(), func(t *testing.T) {
+		synctestSubtest(t, side.String(), func(t *testing.T) {
 			tc := newTestConn(t, side)
 			tc.handshake()
 			tc.ignoreFrame(frameTypeAck)
@@ -295,6 +319,9 @@ func TestConnIDPeerRetiresConnID(t *testing.T) {
 }
 
 func TestConnIDPeerWithZeroLengthConnIDSendsNewConnectionID(t *testing.T) {
+	synctest.Test(t, testConnIDPeerWithZeroLengthConnIDSendsNewConnectionID)
+}
+func testConnIDPeerWithZeroLengthConnIDSendsNewConnectionID(t *testing.T) {
 	// "An endpoint that selects a zero-length connection ID during the handshake
 	// cannot issue a new connection ID."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.1-8
@@ -317,6 +344,9 @@ func TestConnIDPeerWithZeroLengthConnIDSendsNewConnectionID(t *testing.T) {
 }
 
 func TestConnIDPeerRequestsRetirement(t *testing.T) {
+	synctest.Test(t, testConnIDPeerRequestsRetirement)
+}
+func testConnIDPeerRequestsRetirement(t *testing.T) {
 	// "Upon receipt of an increased Retire Prior To field, the peer MUST
 	// stop using the corresponding connection IDs and retire them with
 	// RETIRE_CONNECTION_ID frames [...]"
@@ -341,6 +371,9 @@ func TestConnIDPeerRequestsRetirement(t *testing.T) {
 }
 
 func TestConnIDPeerDoesNotAcknowledgeRetirement(t *testing.T) {
+	synctest.Test(t, testConnIDPeerDoesNotAcknowledgeRetirement)
+}
+func testConnIDPeerDoesNotAcknowledgeRetirement(t *testing.T) {
 	// "An endpoint SHOULD limit the number of connection IDs it has retired locally
 	// for which RETIRE_CONNECTION_ID frames have not yet been acknowledged."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2-6
@@ -350,7 +383,8 @@ func TestConnIDPeerDoesNotAcknowledgeRetirement(t *testing.T) {
 	tc.ignoreFrame(frameTypeRetireConnectionID)
 
 	// Send a number of NEW_CONNECTION_ID frames, each retiring an old one.
-	for seq := int64(0); seq < 7; seq++ {
+	for seq := range int64((3 * activeConnIDLimit) + 1) {
+		tc.wantIdle("no error yet")
 		tc.writeFrames(packetType1RTT,
 			debugFrameNewConnectionID{
 				seq:           seq + 2,
@@ -366,6 +400,9 @@ func TestConnIDPeerDoesNotAcknowledgeRetirement(t *testing.T) {
 }
 
 func TestConnIDRepeatedNewConnectionIDFrame(t *testing.T) {
+	synctest.Test(t, testConnIDRepeatedNewConnectionIDFrame)
+}
+func testConnIDRepeatedNewConnectionIDFrame(t *testing.T) {
 	// "Receipt of the same [NEW_CONNECTION_ID] frame multiple times
 	// MUST NOT be treated as a connection error.
 	// https://www.rfc-editor.org/rfc/rfc9000#section-19.15-7
@@ -389,6 +426,9 @@ func TestConnIDRepeatedNewConnectionIDFrame(t *testing.T) {
 }
 
 func TestConnIDForSequenceNumberChanges(t *testing.T) {
+	synctest.Test(t, testConnIDForSequenceNumberChanges)
+}
+func testConnIDForSequenceNumberChanges(t *testing.T) {
 	// "[...] if a sequence number is used for different connection IDs,
 	// the endpoint MAY treat that receipt as a connection error
 	// of type PROTOCOL_VIOLATION."
@@ -417,6 +457,9 @@ func TestConnIDForSequenceNumberChanges(t *testing.T) {
 }
 
 func TestConnIDRetirePriorToAfterNewConnID(t *testing.T) {
+	synctest.Test(t, testConnIDRetirePriorToAfterNewConnID)
+}
+func testConnIDRetirePriorToAfterNewConnID(t *testing.T) {
 	// "Receiving a value in the Retire Prior To field that is greater than
 	// that in the Sequence Number field MUST be treated as a connection error
 	// of type FRAME_ENCODING_ERROR.
@@ -438,6 +481,9 @@ func TestConnIDRetirePriorToAfterNewConnID(t *testing.T) {
 }
 
 func TestConnIDAlreadyRetired(t *testing.T) {
+	synctest.Test(t, testConnIDAlreadyRetired)
+}
+func testConnIDAlreadyRetired(t *testing.T) {
 	// "An endpoint that receives a NEW_CONNECTION_ID frame with a
 	// sequence number smaller than the Retire Prior To field of a
 	// previously received NEW_CONNECTION_ID frame MUST send a
@@ -474,6 +520,9 @@ func TestConnIDAlreadyRetired(t *testing.T) {
 }
 
 func TestConnIDRepeatedRetireConnectionIDFrame(t *testing.T) {
+	synctest.Test(t, testConnIDRepeatedRetireConnectionIDFrame)
+}
+func testConnIDRepeatedRetireConnectionIDFrame(t *testing.T) {
 	tc := newTestConn(t, clientSide)
 	tc.handshake()
 	tc.ignoreFrame(frameTypeAck)
@@ -495,6 +544,9 @@ func TestConnIDRepeatedRetireConnectionIDFrame(t *testing.T) {
 }
 
 func TestConnIDRetiredUnsent(t *testing.T) {
+	synctest.Test(t, testConnIDRetiredUnsent)
+}
+func testConnIDRetiredUnsent(t *testing.T) {
 	// "Receipt of a RETIRE_CONNECTION_ID frame containing a sequence number
 	// greater than any previously sent to the peer MUST be treated as a
 	// connection error of type PROTOCOL_VIOLATION."
@@ -514,6 +566,9 @@ func TestConnIDRetiredUnsent(t *testing.T) {
 }
 
 func TestConnIDUsePreferredAddressConnID(t *testing.T) {
+	synctest.Test(t, testConnIDUsePreferredAddressConnID)
+}
+func testConnIDUsePreferredAddressConnID(t *testing.T) {
 	// Peer gives us a connection ID in the preferred address transport parameter.
 	// We don't use the preferred address at this time, but we should use the
 	// connection ID. (It isn't tied to any specific address.)
@@ -545,6 +600,9 @@ func TestConnIDUsePreferredAddressConnID(t *testing.T) {
 }
 
 func TestConnIDPeerProvidesPreferredAddrAndTooManyConnIDs(t *testing.T) {
+	synctest.Test(t, testConnIDPeerProvidesPreferredAddrAndTooManyConnIDs)
+}
+func testConnIDPeerProvidesPreferredAddrAndTooManyConnIDs(t *testing.T) {
 	// Peer gives us more conn ids than our advertised limit,
 	// including a conn id in the preferred address transport parameter.
 	cid := testPeerConnID(10)
@@ -557,19 +615,27 @@ func TestConnIDPeerProvidesPreferredAddrAndTooManyConnIDs(t *testing.T) {
 	tc.uncheckedHandshake()
 	tc.ignoreFrame(frameTypeAck)
 
-	tc.writeFrames(packetType1RTT,
-		debugFrameNewConnectionID{
-			seq:           2,
-			retirePriorTo: 0,
-			connID:        testPeerConnID(2),
-		})
-	tc.wantFrame("peer provided 3 connection IDs, our limit is 2",
+	seq := int64(2)
+	for seq <= activeConnIDLimit {
+		tc.wantIdle("no error yet")
+		tc.writeFrames(packetType1RTT,
+			debugFrameNewConnectionID{
+				seq:           seq,
+				retirePriorTo: 0,
+				connID:        testPeerConnID(seq),
+			})
+		seq++
+	}
+	tc.wantFrame("peer provided too many connection IDs",
 		packetType1RTT, debugFrameConnectionCloseTransport{
 			code: errConnectionIDLimit,
 		})
 }
 
 func TestConnIDPeerWithZeroLengthIDProvidesPreferredAddr(t *testing.T) {
+	synctest.Test(t, testConnIDPeerWithZeroLengthIDProvidesPreferredAddr)
+}
+func testConnIDPeerWithZeroLengthIDProvidesPreferredAddr(t *testing.T) {
 	// Peer gives us more conn ids than our advertised limit,
 	// including a conn id in the preferred address transport parameter.
 	tc := newTestConn(t, serverSide, func(p *transportParameters) {
@@ -598,7 +664,7 @@ func TestConnIDInitialSrcConnIDMismatch(t *testing.T) {
 	// "Endpoints MUST validate that received [initial_source_connection_id]
 	// parameters match received connection ID values."
 	// https://www.rfc-editor.org/rfc/rfc9000#section-7.3-3
-	testSides(t, "", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "", func(t *testing.T, side connSide) {
 		tc := newTestConn(t, side, func(p *transportParameters) {
 			p.initialSrcConnID = []byte("invalid")
 		})
@@ -623,7 +689,7 @@ func TestConnIDInitialSrcConnIDMismatch(t *testing.T) {
 }
 
 func TestConnIDsCleanedUpAfterClose(t *testing.T) {
-	testSides(t, "", func(t *testing.T, side connSide) {
+	testSidesSynctest(t, "", func(t *testing.T, side connSide) {
 		tc := newTestConn(t, side, func(p *transportParameters) {
 			if side == clientSide {
 				token := testPeerStatelessResetToken(0)
@@ -666,10 +732,12 @@ func TestConnIDsCleanedUpAfterClose(t *testing.T) {
 }
 
 func TestConnIDRetiredConnIDResent(t *testing.T) {
+	synctest.Test(t, testConnIDRetiredConnIDResent)
+}
+func testConnIDRetiredConnIDResent(t *testing.T) {
 	tc := newTestConn(t, serverSide)
 	tc.handshake()
 	tc.ignoreFrame(frameTypeAck)
-	//tc.ignoreFrame(frameTypeRetireConnectionID)
 
 	// Send CID 2, retire 0-1 (negotiated during the handshake).
 	tc.writeFrames(packetType1RTT,
@@ -712,4 +780,135 @@ func TestConnIDRetiredConnIDResent(t *testing.T) {
 		t.Fatalf("connection has state for %v connection IDs, want %v", got, want)
 	}
 	tc.wantIdle("server does not re-retire already retired CID 2")
+}
+
+func TestRejectInitialSrcConnIDTooLong(t *testing.T) {
+	synctest.Test(t, testRejectInitialSrcConnIDTooLong)
+}
+func testRejectInitialSrcConnIDTooLong(t *testing.T) {
+	config := &Config{
+		TLSConfig: newTestTLSConfig(serverSide),
+	}
+	te := newTestEndpoint(t, config)
+	srcID := make([]byte, maxConnIDLen+1) // too long
+	dstID := testLocalConnID(-1)
+	params := defaultTransportParameters()
+	params.initialSrcConnID = srcID
+	initialCrypto := initialClientCrypto(t, te, params)
+
+	te.writeDatagram(&testDatagram{
+		packets: []*testPacket{{
+			ptype:     packetTypeInitial,
+			num:       0,
+			version:   quicVersion1,
+			srcConnID: srcID,
+			dstConnID: dstID,
+			frames: []debugFrame{
+				debugFrameCrypto{
+					data: initialCrypto,
+				},
+			},
+		}},
+		path:       defaultEndpointPath,
+		paddedSize: 1200,
+	})
+	te.wantIdle("server should ignore Initial with too-long SCID")
+}
+
+func TestRejectInitialDstConnIDTooLong(t *testing.T) {
+	synctest.Test(t, testRejectInitialDstConnIDTooLong)
+}
+func testRejectInitialDstConnIDTooLong(t *testing.T) {
+	config := &Config{
+		TLSConfig: newTestTLSConfig(serverSide),
+	}
+	te := newTestEndpoint(t, config)
+	srcID := testPeerConnID(0)
+	dstID := make([]byte, maxConnIDLen+1) // too long
+	params := defaultTransportParameters()
+	params.initialSrcConnID = srcID
+	initialCrypto := initialClientCrypto(t, te, params)
+
+	te.writeDatagram(&testDatagram{
+		packets: []*testPacket{{
+			ptype:     packetTypeInitial,
+			num:       0,
+			version:   quicVersion1,
+			srcConnID: srcID,
+			dstConnID: dstID,
+			frames: []debugFrame{
+				debugFrameCrypto{
+					data: initialCrypto,
+				},
+			},
+		}},
+		path:       defaultEndpointPath,
+		paddedSize: 1200,
+	})
+	te.wantIdle("server should ignore Initial with too-long DCID")
+}
+
+func TestConnIDAllocationsForPath(t *testing.T) {
+	synctest.Test(t, testConnIDAllocationsForPath)
+}
+func testConnIDAllocationsForPath(t *testing.T) {
+	tc := newTestConn(t, clientSide)
+	tc.handshake()
+	tc.ignoreFrame(frameTypeAck)
+
+	type wantDstConnID struct {
+		path pathAddrs
+		cid  []byte // nil for no ID available
+	}
+	wantDstConnIDs := func(t *testing.T, expectation string, want []wantDstConnID) {
+		t.Helper()
+		for _, w := range want {
+			wantOK := w.cid != nil
+			got, ok := tc.conn.connIDState.dstConnIDForPath(w.path)
+			if ok == wantOK && bytes.Equal(got, w.cid) {
+				continue
+			}
+			t.Errorf("%v: dstConnIDForPath(%v) = {%x}, %v; want {%x}, %v", expectation, w.path, got, ok, w.cid, wantOK)
+		}
+	}
+
+	var (
+		path1 = tc.newPeerPath()
+		path2 = tc.newPeerPath()
+		path3 = tc.newPeerPath()
+		path4 = tc.newPeerPath()
+	)
+
+	// Handshake negotiated two DCIDs.
+	wantDstConnIDs(t, "two CIDs available", []wantDstConnID{
+		{tc.path, testPeerConnID(0)},
+		{path1, testPeerConnID(1)},
+		{path2, nil},
+	})
+
+	// Provide one more CID.
+	tc.writeFrames(packetType1RTT,
+		debugFrameNewConnectionID{
+			seq:           2,
+			retirePriorTo: 0,
+			connID:        testPeerConnID(2),
+			token:         testPeerStatelessResetToken(2),
+		})
+	wantDstConnIDs(t, "one more CID available", []wantDstConnID{
+		{path3, testPeerConnID(2)},
+		{path4, nil},
+	})
+	wantDstConnIDs(t, "CID assignments are stable", []wantDstConnID{
+		{tc.path, testPeerConnID(0)},
+		{path1, testPeerConnID(1)},
+		{path2, nil},
+		{path3, testPeerConnID(2)},
+		{path4, nil},
+	})
+
+	// Abandon a path.
+	tc.conn.connIDState.abandonPath(tc.conn, path1)
+	wantDstConnIDs(t, "path 1 CID no longer available", []wantDstConnID{
+		{path1, nil},
+	})
 }

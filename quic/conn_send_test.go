@@ -2,16 +2,19 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
+	"crypto/tls"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestAckElicitingAck(t *testing.T) {
+	synctest.Test(t, testAckElicitingAck)
+}
+func testAckElicitingAck(t *testing.T) {
 	// "A receiver that sends only non-ack-eliciting packets [...] might not receive
 	// an acknowledgment for a long period of time.
 	// [...] a receiver could send a [...] ack-eliciting frame occasionally [...]
@@ -24,7 +27,7 @@ func TestAckElicitingAck(t *testing.T) {
 	tc.handshake()
 	const count = 100
 	for i := 0; i < count; i++ {
-		tc.advance(1 * time.Millisecond)
+		time.Sleep(1 * time.Millisecond)
 		tc.writeFrames(packetType1RTT,
 			debugFramePing{},
 		)
@@ -40,6 +43,9 @@ func TestAckElicitingAck(t *testing.T) {
 }
 
 func TestSendPacketNumberSize(t *testing.T) {
+	synctest.Test(t, testSendPacketNumberSize)
+}
+func testSendPacketNumberSize(t *testing.T) {
 	tc := newTestConn(t, clientSide, permissiveTransportParameters)
 	tc.handshake()
 
@@ -68,7 +74,11 @@ func TestSendPacketNumberSize(t *testing.T) {
 	// current packet and the max acked one is sufficiently large.
 	for want := maxAcked + 1; want < maxAcked+0x100; want++ {
 		p := recvPing()
-		if p.num != want {
+		if p.num == want+1 {
+			// The conn skipped a packet number
+			// (defense against optimistic ACK attacks).
+			want++
+		} else if p.num != want {
 			t.Fatalf("received packet number %v, want %v", p.num, want)
 		}
 		gotPnumLen := int(p.header&0x03) + 1
@@ -79,5 +89,77 @@ func TestSendPacketNumberSize(t *testing.T) {
 		if gotPnumLen != wantPnumLen {
 			t.Fatalf("packet number 0x%x encoded with %v bytes, want %v (max acked = %v)", p.num, gotPnumLen, wantPnumLen, maxAcked)
 		}
+	}
+}
+
+func TestConnSendAntiAmplificationInitialFlightBlocked(t *testing.T) {
+	synctest.Test(t, testConnSendAntiAmplificationInitialFlightBlocked)
+}
+func testConnSendAntiAmplificationInitialFlightBlocked(t *testing.T) {
+	tc := newTestConn(t, serverSide, permissiveTransportParameters, func(c *Config) {
+		c.TLSConfig.Certificates = []tls.Certificate{bigCert}
+	})
+
+	// Client sends an Initial packet, datagram padded to 1200 bytes.
+	tc.writeFrames(packetTypeInitial,
+		debugFrameCrypto{
+			data: tc.cryptoDataIn[tls.QUICEncryptionLevelInitial],
+		})
+	bytesSent := 1200
+
+	// Server sends as much data as it can.
+	// Each packet is padded to 1200 bytes.
+	// Server is blocked by the anti-amplification limit.
+	bytesRead := 0
+	for {
+		dgram := tc.endpoint.read()
+		if dgram == nil {
+			break
+		}
+		bytesRead += len(dgram)
+	}
+	if got, want := bytesRead, 3*bytesSent; got != want {
+		t.Fatalf("server sent %v bytes in its initial flight; want %v", got, want)
+	}
+
+	// Wait until the server's PTO timer fires.
+	// The server can't send a PTO probe, however,
+	// because it's still blocked by the anti-amplification limit.
+	time.Sleep(2 * time.Second)
+
+	// Client sends a small packet, increasing the anti-amplification limit
+	// but not by enough to permit the server to send another fully-padded packet.
+	//
+	// The following is a hand-crafted 0-RTT-ish packet.
+	// It isn't valid, but it has the right DCID so it gets routed to our conn
+	// and increases the anti-amplification limit.
+	dcid := tc.conn.connIDState.local[0].cid
+	pkt := []byte{
+		0b11010000,
+		0, 0, 0, 1,
+		byte(len(dcid)),
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+	}
+	copy(pkt[6:], dcid)
+	tc.endpoint.write(&datagram{
+		b:    pkt,
+		path: tc.path,
+	})
+	bytesSent += len(pkt)
+
+	// We've just increased the server's anti-amplification limit.
+	// Ensure it doesn't exceed the limit with whatever it sends now.
+	for {
+		dgram := tc.endpoint.read()
+		if dgram == nil {
+			break
+		}
+		bytesRead += len(dgram)
+	}
+	if bytesRead > 3*bytesSent {
+		t.Fatalf("server exceeded anti-amplification limit: sent %v bytes > 3*%v bytes received", bytesRead, bytesSent)
 	}
 }

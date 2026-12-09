@@ -6,8 +6,8 @@ package httpcommon
 
 import (
 	"cmp"
-	"io"
-	"net/http"
+	"context"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -27,9 +27,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}{{
 		name: "simple request",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				return must(http.NewRequest("GET", "https://example.tld/", nil))
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -47,12 +49,10 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "host set from URL",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Host = ""
-				req.URL.Host = "example.tld"
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    &url.URL{Scheme: "https", Host: "example.tld", Path: "/"},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -70,11 +70,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "chunked transfer-encoding",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Transfer-Encoding", "chunked") // ignored
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Transfer-Encoding": {"chunked"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -92,11 +95,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "connection close",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Connection", "close")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Connection": {"close"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -114,11 +120,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "connection keep-alive",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Connection", "keep-alive")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Connection": {"keep-alive"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -136,9 +145,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "normal connect",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				return must(http.NewRequest("CONNECT", "https://example.tld/", nil))
-			}(),
+			Request: Request{
+				Method: "CONNECT",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -154,11 +165,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "extended connect",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("CONNECT", "https://example.tld/", nil))
-				req.Header.Set(":protocol", "foo")
-				return req
-			}(),
+			Request: Request{
+				Method: "CONNECT",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					":protocol": {"foo"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -177,13 +191,15 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "trailers",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Trailer = make(http.Header)
-				req.Trailer.Set("a", "1")
-				req.Trailer.Set("b", "2")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Trailer: map[string][]string{
+					"A": {"1"},
+					"B": {"2"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -202,11 +218,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "override user-agent",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("User-Agent", "GopherTron 9000")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"User-Agent": {"GopherTron 9000"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -224,11 +243,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "disable user-agent",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header["User-Agent"] = nil
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"User-Agent": nil,
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -245,11 +267,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "ignore host header",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Host", "gophers.tld/") // ignored
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Host": {"gophers.tld/"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -267,11 +292,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "crumble cookie header",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Cookie", "a=b; b=c; c=d")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Cookie": {"a=b; b=c; c=d"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -293,9 +321,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "post with nil body",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				return must(http.NewRequest("POST", "https://example.tld/", nil))
-			}(),
+			Request: Request{
+				Method: "POST",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -314,9 +344,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "post with NoBody",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				return must(http.NewRequest("POST", "https://example.tld/", http.NoBody))
-			}(),
+			Request: Request{
+				Method: "POST",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -335,12 +367,12 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "post with Content-Length",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				type reader struct{ io.ReadCloser }
-				req := must(http.NewRequest("POST", "https://example.tld/", reader{}))
-				req.ContentLength = 10
-				return req
-			}(),
+			Request: Request{
+				Method:              "POST",
+				URL:                 must(url.Parse("https://example.tld/")),
+				Host:                "example.tld",
+				ActualContentLength: 10,
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -359,11 +391,12 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "post with unknown Content-Length",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				type reader struct{ io.ReadCloser }
-				req := must(http.NewRequest("POST", "https://example.tld/", reader{}))
-				return req
-			}(),
+			Request: Request{
+				Method:              "POST",
+				URL:                 must(url.Parse("https://example.tld/")),
+				Host:                "example.tld",
+				ActualContentLength: -1,
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -381,11 +414,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "explicit accept-encoding",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Accept-Encoding", "deflate")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Accept-Encoding": {"deflate"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -403,9 +439,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "head request",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				return must(http.NewRequest("HEAD", "https://example.tld/", nil))
-			}(),
+			Request: Request{
+				Method: "HEAD",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -422,11 +460,14 @@ func TestEncodeHeaders(t *testing.T) {
 	}, {
 		name: "range request",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("HEAD", "https://example.tld/", nil))
-				req.Header.Set("Range", "bytes=0-10")
-				return req
-			}(),
+			Request: Request{
+				Method: "HEAD",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Range": {"bytes=0-10"},
+				},
+			},
 			DefaultUserAgent: "default-user-agent",
 		},
 		want: EncodeHeadersResult{
@@ -444,11 +485,11 @@ func TestEncodeHeaders(t *testing.T) {
 	}} {
 		t.Run(test.name, func(t *testing.T) {
 			var gotHeaders []header
-			if IsRequestGzip(test.in.Request, test.disableCompression) {
+			if IsRequestGzip(test.in.Request.Method, test.in.Request.Header, test.disableCompression) {
 				test.in.AddGzipHeader = true
 			}
 
-			got, err := EncodeHeaders(test.in, func(name, value string) {
+			got, err := EncodeHeaders(context.Background(), test.in, func(name, value string) {
 				gotHeaders = append(gotHeaders, header{name, value})
 			})
 			if err != nil {
@@ -490,151 +531,183 @@ func TestEncodeHeaderErrors(t *testing.T) {
 	}{{
 		name: "URL is nil",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.URL = nil
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				Host:   "example.tld",
+			},
 		},
 		want: "URL is nil",
 	}, {
 		name: "upgrade header is set",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Upgrade", "foo")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Upgrade": {"foo"},
+				},
+			},
 		},
 		want: "Upgrade",
 	}, {
 		name: "unsupported transfer-encoding header",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Transfer-Encoding", "identity")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Transfer-Encoding": {"identity"},
+				},
+			},
 		},
 		want: "Transfer-Encoding",
 	}, {
 		name: "unsupported connection header",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("Connection", "x")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"Connection": {"x"},
+				},
+			},
 		},
 		want: "Connection",
 	}, {
 		name: "invalid host",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Host = "\x00.tld"
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "\x00.tld",
+			},
 		},
 		want: "Host",
 	}, {
 		name: "protocol header is set",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set(":protocol", "foo")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					":protocol": {"foo"},
+				},
+			},
 		},
 		want: ":protocol",
 	}, {
 		name: "invalid path",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.URL.Path = "no_leading_slash"
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL: &url.URL{
+					Scheme: "https",
+					Host:   "example.tld",
+					Path:   "no_leading_slash",
+				},
+				Host: "example.tld",
+			},
 		},
 		want: "path",
 	}, {
 		name: "invalid header name",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("x\ny", "foo")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"x\ny": {"foo"},
+				},
+			},
 		},
 		want: "header",
 	}, {
 		name: "invalid header value",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("x", "foo\nbar")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"x": {"foo\nbar"},
+				},
+			},
 		},
 		want: "header",
 	}, {
 		name: "invalid trailer",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Trailer = make(http.Header)
-				req.Trailer.Set("x\ny", "foo")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Trailer: map[string][]string{
+					"x\ny": {"foo"},
+				},
+			},
 		},
 		want: "trailer",
 	}, {
 		name: "transfer-encoding trailer",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Trailer = make(http.Header)
-				req.Trailer.Set("Transfer-Encoding", "chunked")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Trailer: map[string][]string{
+					"Transfer-Encoding": {"chunked"},
+				},
+			},
 		},
 		want: "Trailer",
 	}, {
 		name: "trailer trailer",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Trailer = make(http.Header)
-				req.Trailer.Set("Trailer", "chunked")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Trailer: map[string][]string{
+					"Trailer": {"chunked"},
+				},
+			},
 		},
 		want: "Trailer",
 	}, {
 		name: "content-length trailer",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Trailer = make(http.Header)
-				req.Trailer.Set("Content-Length", "0")
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Trailer: map[string][]string{
+					"Content-Length": {"0"},
+				},
+			},
 		},
 		want: "Trailer",
 	}, {
 		name: "too many headers",
 		in: EncodeHeadersParam{
-			Request: func() *http.Request {
-				req := must(http.NewRequest("GET", "https://example.tld/", nil))
-				req.Header.Set("X-Foo", strings.Repeat("x", 1000))
-				return req
-			}(),
+			Request: Request{
+				Method: "GET",
+				URL:    must(url.Parse("https://example.tld/")),
+				Host:   "example.tld",
+				Header: map[string][]string{
+					"X-Foo": {strings.Repeat("x", 1000)},
+				},
+			},
 			PeerMaxHeaderListSize: 1000,
 		},
 		want: "limit",
 	}} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := EncodeHeaders(test.in, func(name, value string) {})
+			_, err := EncodeHeaders(context.Background(), test.in, func(name, value string) {})
 			if err == nil {
 				t.Fatalf("EncodeHeaders = nil, want %q", test.want)
 			}
@@ -650,43 +723,4 @@ func must[T any](v T, err error) T {
 		panic(err)
 	}
 	return v
-}
-
-type panicReader struct{}
-
-func (panicReader) Read([]byte) (int, error) { panic("unexpected Read") }
-func (panicReader) Close() error             { panic("unexpected Close") }
-
-func TestActualContentLength(t *testing.T) {
-	tests := []struct {
-		req  *http.Request
-		want int64
-	}{
-		// Verify we don't read from Body:
-		0: {
-			req:  &http.Request{Body: panicReader{}},
-			want: -1,
-		},
-		// nil Body means 0, regardless of ContentLength:
-		1: {
-			req:  &http.Request{Body: nil, ContentLength: 5},
-			want: 0,
-		},
-		// ContentLength is used if set.
-		2: {
-			req:  &http.Request{Body: panicReader{}, ContentLength: 5},
-			want: 5,
-		},
-		// http.NoBody means 0, not -1.
-		3: {
-			req:  &http.Request{Body: http.NoBody},
-			want: 0,
-		},
-	}
-	for i, tt := range tests {
-		got := ActualContentLength(tt.req)
-		if got != tt.want {
-			t.Errorf("test[%d]: got %d; want %d", i, got, tt.want)
-		}
-	}
 }

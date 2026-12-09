@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -50,7 +48,7 @@ const (
 	// we're willing to send to the peer.
 	//
 	// https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-6.2.1
-	activeConnIDLimit        = 2
+	activeConnIDLimit        = 4
 	maxPeerActiveConnIDLimit = 4
 )
 

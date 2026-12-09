@@ -2,16 +2,18 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 )
 
 func TestConnInflowReturnOnRead(t *testing.T) {
+	synctest.Test(t, testConnInflowReturnOnRead)
+}
+func testConnInflowReturnOnRead(t *testing.T) {
 	tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, func(c *Config) {
 		c.MaxConnReadBufferSize = 64
 	})
@@ -43,6 +45,9 @@ func TestConnInflowReturnOnRead(t *testing.T) {
 }
 
 func TestConnInflowReturnOnRacingReads(t *testing.T) {
+	synctest.Test(t, testConnInflowReturnOnRacingReads)
+}
+func testConnInflowReturnOnRacingReads(t *testing.T) {
 	// Perform two reads at the same time,
 	// one for half of MaxConnReadBufferSize
 	// and one for one byte.
@@ -93,42 +98,93 @@ func TestConnInflowReturnOnRacingReads(t *testing.T) {
 }
 
 func TestConnInflowReturnOnClose(t *testing.T) {
-	tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, func(c *Config) {
-		c.MaxConnReadBufferSize = 64
-	})
-	tc.ignoreFrame(frameTypeStopSending)
-	tc.writeFrames(packetType1RTT, debugFrameStream{
-		id:   s.id,
-		data: make([]byte, 64),
-	})
-	s.CloseRead()
-	tc.wantFrame("closing stream updates connection-level flow control",
-		packetType1RTT, debugFrameMaxData{
-			max: 128,
+	for _, read := range []bool{true, false} {
+		name := "with partial read"
+		if !read {
+			name = "without partial read"
+		}
+		synctestSubtest(t, name, func(t *testing.T) {
+			tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, func(c *Config) {
+				c.MaxConnReadBufferSize = 64
+			})
+			tc.ignoreFrame(frameTypeStopSending)
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				data: make([]byte, 32),
+			})
+			if read {
+				if _, err := s.Read(make([]byte, 16)); err != nil {
+					t.Fatalf("s.Read() = %v", err)
+				}
+				tc.wantFrame("reading stream updates connection-level flow control",
+					packetType1RTT, debugFrameMaxData{
+						max: 64 + 32, // 16 read + 16 inbuf = 32 credited.
+					})
+			}
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				off:  32,
+				data: make([]byte, 32),
+			})
+			s.CloseRead()
+			tc.wantFrame("closing stream updates connection-level flow control",
+				packetType1RTT, debugFrameMaxData{
+					max: 128,
+				})
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				off:  64,
+				data: make([]byte, 32),
+			})
+			tc.wantFrame("data received after CloseRead is discarded and extends connection-level flow control",
+				packetType1RTT, debugFrameMaxData{
+					max: 160,
+				})
 		})
+	}
 }
 
 func TestConnInflowReturnOnReset(t *testing.T) {
-	tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, func(c *Config) {
-		c.MaxConnReadBufferSize = 64
-	})
-	tc.ignoreFrame(frameTypeStopSending)
-	tc.writeFrames(packetType1RTT, debugFrameStream{
-		id:   s.id,
-		data: make([]byte, 32),
-	})
-	tc.writeFrames(packetType1RTT, debugFrameResetStream{
-		id:        s.id,
-		finalSize: 64,
-	})
-	s.CloseRead()
-	tc.wantFrame("receiving stream reseet updates connection-level flow control",
-		packetType1RTT, debugFrameMaxData{
-			max: 128,
+	for _, read := range []bool{true, false} {
+		name := "with partial read"
+		if !read {
+			name = "without partial read"
+		}
+		synctestSubtest(t, name, func(t *testing.T) {
+			tc, s := newTestConnAndRemoteStream(t, serverSide, uniStream, func(c *Config) {
+				c.MaxConnReadBufferSize = 64
+			})
+			tc.ignoreFrame(frameTypeStopSending)
+			tc.writeFrames(packetType1RTT, debugFrameStream{
+				id:   s.id,
+				data: make([]byte, 32),
+			})
+			if read {
+				if _, err := s.Read(make([]byte, 16)); err != nil {
+					t.Fatalf("s.Read() = %v", err)
+				}
+				tc.wantFrame("reading stream updates connection-level flow control",
+					packetType1RTT, debugFrameMaxData{
+						max: 64 + 32, // 16 read + 16 inbuf = 32 credited.
+					})
+			}
+			tc.writeFrames(packetType1RTT, debugFrameResetStream{
+				id:        s.id,
+				finalSize: 64,
+			})
+			s.CloseRead()
+			tc.wantFrame("receiving stream reset updates connection-level flow control",
+				packetType1RTT, debugFrameMaxData{
+					max: 128,
+				})
 		})
+	}
 }
 
 func TestConnInflowStreamViolation(t *testing.T) {
+	synctest.Test(t, testConnInflowStreamViolation)
+}
+func testConnInflowStreamViolation(t *testing.T) {
 	tc := newTestConn(t, serverSide, func(c *Config) {
 		c.MaxConnReadBufferSize = 100
 	})
@@ -171,6 +227,9 @@ func TestConnInflowStreamViolation(t *testing.T) {
 }
 
 func TestConnInflowResetViolation(t *testing.T) {
+	synctest.Test(t, testConnInflowResetViolation)
+}
+func testConnInflowResetViolation(t *testing.T) {
 	tc := newTestConn(t, serverSide, func(c *Config) {
 		c.MaxConnReadBufferSize = 100
 	})
@@ -199,6 +258,9 @@ func TestConnInflowResetViolation(t *testing.T) {
 }
 
 func TestConnInflowMultipleStreams(t *testing.T) {
+	synctest.Test(t, testConnInflowMultipleStreams)
+}
+func testConnInflowMultipleStreams(t *testing.T) {
 	tc := newTestConn(t, serverSide, func(c *Config) {
 		c.MaxConnReadBufferSize = 128
 	})
@@ -246,9 +308,25 @@ func TestConnInflowMultipleStreams(t *testing.T) {
 		packetType1RTT, debugFrameMaxData{
 			max: 128 + 32 + 1 + 32 + 1,
 		})
+
+	// Current limit is 194 (128 + 32 + 1 + 32 + 1).
+	// Available window is 194 - 128 = 66 bytes.
+	// Send 67 bytes on streams[0] to violate flow control.
+	tc.writeFrames(packetType1RTT, debugFrameStream{
+		id:   streams[0].id,
+		off:  32,
+		data: make([]byte, 67),
+	})
+	tc.wantFrame("peer violates MAX_DATA limit",
+		packetType1RTT, debugFrameConnectionCloseTransport{
+			code: errFlowControl,
+		})
 }
 
 func TestConnOutflowBlocked(t *testing.T) {
+	synctest.Test(t, testConnOutflowBlocked)
+}
+func testConnOutflowBlocked(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, uniStream,
 		permissiveTransportParameters,
 		func(p *transportParameters) {
@@ -293,6 +371,9 @@ func TestConnOutflowBlocked(t *testing.T) {
 }
 
 func TestConnOutflowMaxDataDecreases(t *testing.T) {
+	synctest.Test(t, testConnOutflowMaxDataDecreases)
+}
+func testConnOutflowMaxDataDecreases(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, uniStream,
 		permissiveTransportParameters,
 		func(p *transportParameters) {
@@ -320,6 +401,9 @@ func TestConnOutflowMaxDataDecreases(t *testing.T) {
 }
 
 func TestConnOutflowMaxDataRoundRobin(t *testing.T) {
+	synctest.Test(t, testConnOutflowMaxDataRoundRobin)
+}
+func testConnOutflowMaxDataRoundRobin(t *testing.T) {
 	ctx := canceledContext()
 	tc := newTestConn(t, clientSide, permissiveTransportParameters,
 		func(p *transportParameters) {
@@ -372,6 +456,9 @@ func TestConnOutflowMaxDataRoundRobin(t *testing.T) {
 }
 
 func TestConnOutflowMetaAndData(t *testing.T) {
+	synctest.Test(t, testConnOutflowMetaAndData)
+}
+func testConnOutflowMetaAndData(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters,
 		func(p *transportParameters) {
@@ -400,6 +487,9 @@ func TestConnOutflowMetaAndData(t *testing.T) {
 }
 
 func TestConnOutflowResentData(t *testing.T) {
+	synctest.Test(t, testConnOutflowResentData)
+}
+func testConnOutflowResentData(t *testing.T) {
 	tc, s := newTestConnAndLocalStream(t, clientSide, bidiStream,
 		permissiveTransportParameters,
 		func(p *transportParameters) {

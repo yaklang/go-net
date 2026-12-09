@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21 && (quicbasicnet || !(darwin || linux))
+//go:build quicbasicnet || !(darwin || linux)
 
 package quic
 
@@ -40,23 +40,27 @@ func (c *netUDPConn) LocalAddr() netip.AddrPort {
 	return a.AddrPort()
 }
 
-func (c *netUDPConn) Read(f func(*datagram)) {
+func (c *netUDPConn) LocalAddrFor(remote netip.AddrPort) (netip.AddrPort, error) {
+	return localAddrFor(c.LocalAddr(), remote)
+}
+
+func (c *netUDPConn) Read(f func(*datagram)) error {
 	for {
 		dgram := newDatagram()
-		n, _, _, peerAddr, err := c.c.ReadMsgUDPAddrPort(dgram.b, nil)
+		n, peerAddr, err := c.c.ReadFromUDPAddrPort(dgram.b)
 		if err != nil {
-			return
+			return err
 		}
 		if n == 0 {
 			continue
 		}
-		dgram.peerAddr = unmapAddrPort(peerAddr)
+		dgram.path = pathAddrs{peer: unmapAddrPort(peerAddr)}
 		dgram.b = dgram.b[:n]
 		f(dgram)
 	}
 }
 
 func (c *netUDPConn) Write(dgram datagram) error {
-	_, err := c.c.WriteToUDPAddrPort(dgram.b, dgram.peerAddr)
+	_, err := c.c.WriteToUDPAddrPort(dgram.b, dgram.path.peer)
 	return err
 }

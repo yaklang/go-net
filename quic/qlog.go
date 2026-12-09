@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -120,7 +118,7 @@ func (c *Conn) logConnectionClosed() {
 	err := c.lifetime.finalErr
 	trigger := "error"
 	switch e := err.(type) {
-	case *ApplicationError:
+	case *ConnectionCloseError:
 		// TODO: Distinguish between peer and locally-initiated close.
 		trigger = "application"
 	case localTransportError:

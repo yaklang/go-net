@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -12,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sync"
 
 	"golang.org/x/net/internal/quic/quicwire"
 )
@@ -44,15 +43,16 @@ type Stream struct {
 	//
 	// The gate condition is set if a read from the stream will not block,
 	// either because the stream has available data or because the read will fail.
-	ingate      gate
-	in          pipe            // received data
-	inwin       int64           // last MAX_STREAM_DATA sent to the peer
-	insendmax   sentVal         // set when we should send MAX_STREAM_DATA to the peer
-	inmaxbuf    int64           // maximum amount of data we will buffer
-	insize      int64           // stream final size; -1 before this is known
-	inset       rangeset[int64] // received ranges
-	inclosed    sentVal         // set by CloseRead
-	inresetcode int64           // RESET_STREAM code received from the peer; -1 if not reset
+	ingate       gate
+	in           pipe            // received data
+	inwin        int64           // last MAX_STREAM_DATA sent to the peer
+	insendmax    sentVal         // set when we should send MAX_STREAM_DATA to the peer
+	inmaxbuf     int64           // maximum amount of data we will buffer
+	insize       int64           // stream final size; -1 before this is known
+	inset        rangeset[int64] // received ranges
+	inclosed     sentVal         // set by CloseRead
+	inclosedcode uint64          // code to send in STOP_SENDING
+	inresetcode  int64           // RESET_STREAM code received from the peer; -1 if not reset
 
 	// outgate's lock guards send-related state.
 	//
@@ -74,9 +74,12 @@ type Stream struct {
 	outresetcode uint64          // reset code to send in RESET_STREAM
 	outdone      chan struct{}   // closed when all data sent
 
-	// Unsynchronized buffers, used for lock-free fast path.
-	inbuf     []byte // received data
-	inbufoff  int    // bytes of inbuf which have been consumed
+	// Buffers used for fast path; mutex-guarded, but uncontended in normal operations.
+	inbufmu  sync.Mutex
+	inbuf    []byte // received data
+	inbufoff int    // bytes of inbuf which have been consumed
+
+	outbufmu  sync.Mutex
 	outbuf    []byte // written data
 	outbufoff int    // bytes of outbuf which contain data to write
 
@@ -189,6 +192,15 @@ func newStream(c *Conn, id streamID) *Stream {
 	return s
 }
 
+// ID returns the QUIC stream ID of s.
+//
+// As specified in RFC 9000, the two least significant bits of a stream ID
+// indicate the initiator and directionality of the stream. The upper bits are
+// the stream number.
+func (s *Stream) ID() int64 {
+	return int64(s.id)
+}
+
 // SetReadContext sets the context used for reads from the stream.
 //
 // It is not safe to call SetReadContext concurrently.
@@ -224,29 +236,41 @@ func (s *Stream) IsWriteOnly() bool {
 // If the peer closes the stream cleanly, Read returns io.EOF after
 // returning all data sent by the peer.
 // If the peer aborts reads on the stream, Read returns
-// an error wrapping StreamResetCode.
+// an error wrapping StreamError.
 //
 // It is not safe to call Read concurrently.
 func (s *Stream) Read(b []byte) (n int, err error) {
 	if s.IsWriteOnly() {
 		return 0, errors.New("read from write-only stream")
 	}
+
+	fastPath := false
+	s.inbufmu.Lock()
 	if len(s.inbuf) > s.inbufoff {
-		// Fast path: If s.inbuf contains unread bytes, return them immediately
-		// without taking a lock.
+		// Fast path: If s.inbuf contains unread bytes, return them
+		// immediately.
 		n = copy(b, s.inbuf[s.inbufoff:])
 		s.inbufoff += n
+		fastPath = true
+	}
+	s.inbufmu.Unlock()
+	if fastPath {
 		return n, nil
 	}
-	if err := s.ingate.waitAndLock(s.inctx, s.conn.testHooks); err != nil {
+
+	if err := s.ingate.waitAndLock(s.inctx); err != nil {
 		return 0, err
 	}
+
 	if s.inbufoff > 0 {
 		// Discard bytes consumed by the fast path above.
 		s.in.discardBefore(s.in.start + int64(s.inbufoff))
+		s.inbufmu.Lock()
 		s.inbufoff = 0
 		s.inbuf = nil
+		s.inbufmu.Unlock()
 	}
+
 	// bytesRead contains the number of bytes of connection-level flow control to return.
 	// We return flow control for bytes read by this Read call, as well as bytes moved
 	// to the fast-path read buffer (s.inbuf).
@@ -261,7 +285,7 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 				return 0, err
 			}
 		}
-		return 0, fmt.Errorf("stream reset by peer: %w", StreamErrorCode(s.inresetcode))
+		return 0, fmt.Errorf("stream reset by peer: %w", StreamError(s.inresetcode))
 	}
 	if s.inclosed.isSet() {
 		return 0, errors.New("read from closed stream")
@@ -279,6 +303,7 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 	bytesRead = int64(len(b))
 	start := s.in.start
 	end := start + int64(len(b))
+	raceAcquire()
 	s.in.copy(start, b)
 	s.in.discardBefore(end)
 	if end == s.insize {
@@ -286,10 +311,13 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 		// No need to update stream flow control.
 		return len(b), io.EOF
 	}
+
 	if len(s.inset) > 0 && s.inset[0].start <= s.in.start && s.inset[0].end > s.in.start {
 		// If we have more readable bytes available, put the next chunk of data
 		// in s.inbuf for lock-free reads.
+		s.inbufmu.Lock()
 		s.inbuf = s.in.peek(s.inset[0].end - s.in.start)
+		s.inbufmu.Unlock()
 		bytesRead += int64(len(s.inbuf))
 	}
 	if s.insize == -1 || s.insize > s.inwin {
@@ -300,6 +328,7 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 			s.insendmax.setUnsent()
 		}
 	}
+
 	return len(b), nil
 }
 
@@ -307,11 +336,19 @@ func (s *Stream) Read(b []byte) (n int, err error) {
 //
 // It is not safe to call ReadByte concurrently.
 func (s *Stream) ReadByte() (byte, error) {
+	fastPath := false
+	s.inbufmu.Lock()
+	var readByte byte
 	if len(s.inbuf) > s.inbufoff {
-		b := s.inbuf[s.inbufoff]
+		readByte = s.inbuf[s.inbufoff]
 		s.inbufoff++
-		return b, nil
+		fastPath = true
 	}
+	s.inbufmu.Unlock()
+	if fastPath {
+		return readByte, nil
+	}
+
 	var b [1]byte
 	n, err := s.Read(b[:])
 	if n > 0 {
@@ -337,12 +374,20 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 	if s.IsReadOnly() {
 		return 0, errors.New("write to read-only stream")
 	}
+
+	fastPath := false
+	s.outbufmu.Lock()
 	if len(b) > 0 && len(s.outbuf)-s.outbufoff >= len(b) {
 		// Fast path: The data to write fits in s.outbuf.
 		copy(s.outbuf[s.outbufoff:], b)
 		s.outbufoff += len(b)
+		fastPath = true
+	}
+	s.outbufmu.Unlock()
+	if fastPath {
 		return len(b), nil
 	}
+
 	canWrite := s.outgate.lock()
 	s.flushFastOutputBuffer()
 	for {
@@ -352,7 +397,7 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		if len(b) > 0 && !canWrite {
 			// Our send buffer is full. Wait for the peer to ack some data.
 			s.outUnlock()
-			if err := s.outgate.waitAndLock(s.outctx, s.conn.testHooks); err != nil {
+			if err := s.outgate.waitAndLock(s.outctx); err != nil {
 				return n, err
 			}
 			// Successfully returning from waitAndLockGate means we are no longer
@@ -380,7 +425,7 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		// We automatically flush if:
 		//   - We have enough data to consume the send window.
 		//     Sending this data may cause the peer to extend the window.
-		//   - We have buffered as much data as we're willing do.
+		//   - We have buffered as much data as we're willing to.
 		//     We need to send data to clear out buffer space.
 		//   - We have enough data to fill a 1-RTT packet using the smallest
 		//     possible maximum datagram size (1200 bytes, less header byte,
@@ -412,28 +457,40 @@ func (s *Stream) Write(b []byte) (n int, err error) {
 		// We set the limit to one less than the send buffer limit (the -1 above)
 		// so that a write which completely fills the buffer will overflow
 		// s.outbuf and trigger a flush.
+		s.outbufmu.Lock()
 		s.outbuf = s.out.availableBuffer()
 		if int64(len(s.outbuf)) > lim {
 			s.outbuf = s.outbuf[:lim]
 		}
+		s.outbufmu.Unlock()
 	}
+	raceReleaseMerge()
 	s.outUnlock()
 	return n, nil
 }
 
 // WriteByte writes a single byte to the stream.
 func (s *Stream) WriteByte(c byte) error {
+	fastPath := false
+	s.outbufmu.Lock()
 	if s.outbufoff < len(s.outbuf) {
 		s.outbuf[s.outbufoff] = c
 		s.outbufoff++
+		fastPath = true
+	}
+	s.outbufmu.Unlock()
+	if fastPath {
 		return nil
 	}
+
 	b := [1]byte{c}
 	_, err := s.Write(b[:])
 	return err
 }
 
 func (s *Stream) flushFastOutputBuffer() {
+	s.outbufmu.Lock()
+	defer s.outbufmu.Unlock()
 	if s.outbuf == nil {
 		return
 	}
@@ -470,7 +527,7 @@ func (s *Stream) writeErrorLocked() error {
 				return err
 			}
 		}
-		return errors.New("write to reset stream")
+		return fmt.Errorf("write to reset stream: %w", StreamError(s.outresetcode))
 	}
 	if s.outclosed.isSet() {
 		return errors.New("write to closed stream")
@@ -514,15 +571,29 @@ func (s *Stream) Close() error {
 }
 
 // CloseRead aborts reads on the stream.
+//
+// It is identical to s.StopSending(0).
+func (s *Stream) CloseRead() error {
+	return s.StopSending(0)
+}
+
+// StopSending aborts reads on the stream.
 // Any blocked reads will be unblocked and return errors.
 //
-// CloseRead notifies the peer that the stream has been closed for reading.
+// StopSending sends an application protocol error code, which must be
+// less than 2^62, to the peer.
 // It does not wait for the peer to acknowledge the closure.
 // Use Close to wait for the peer's acknowledgement.
-func (s *Stream) CloseRead() {
+//
+// StopSending only returns an error if called on a write-only stream.
+func (s *Stream) StopSending(code uint64) error {
 	if s.IsWriteOnly() {
-		return
+		return errors.New("read-close of write-only stream")
 	}
+	if code > quicwire.MaxVarint {
+		return errors.New("stream error code out of range")
+	}
+	code = min(code, quicwire.MaxVarint)
 	s.ingate.lock()
 	if s.inset.isrange(0, s.insize) || s.inresetcode != -1 {
 		// We've already received all data from the peer,
@@ -530,12 +601,19 @@ func (s *Stream) CloseRead() {
 		// This is the same as saying we sent one and they got it.
 		s.inclosed.setReceived()
 	} else {
+		s.inclosedcode = code
 		s.inclosed.set()
 	}
-	discarded := s.in.end - s.in.start
+	s.inbufmu.Lock()
+	discarded := max(0, s.in.end-s.in.start-int64(len(s.inbuf)))
+	s.inbuf = nil
+	s.inbufoff = 0
+	s.inbufmu.Unlock()
 	s.in.discardBefore(s.in.end)
+	s.insendmax.clear()
 	s.inUnlock()
 	s.conn.handleStreamBytesReadOffLoop(discarded) // must be done with ingate unlocked
+	return nil
 }
 
 // CloseWrite aborts writes on the stream.
@@ -544,62 +622,68 @@ func (s *Stream) CloseRead() {
 // CloseWrite sends any data in the stream write buffer to the peer.
 // It does not wait for the peer to acknowledge receipt of the data.
 // Use Close to wait for the peer's acknowledgement.
-func (s *Stream) CloseWrite() {
+//
+// CloseWrite only returns an error if used on a read-only stream.
+func (s *Stream) CloseWrite() error {
 	if s.IsReadOnly() {
-		return
+		return errors.New("write-close of read-only stream")
 	}
 	s.outgate.lock()
 	defer s.outUnlock()
 	s.outclosed.set()
 	s.flushLocked()
+	return nil
 }
 
 // Reset aborts writes on the stream and notifies the peer
 // that the stream was terminated abruptly.
 // Any blocked writes will be unblocked and return errors.
 //
-// Reset sends the application protocol error code, which must be
+// Reset sends an application protocol error code, which must be
 // less than 2^62, to the peer.
 // It does not wait for the peer to acknowledge receipt of the error.
 // Use Close to wait for the peer's acknowledgement.
 //
 // Reset does not affect reads.
 // Use CloseRead to abort reads on the stream.
-func (s *Stream) Reset(code uint64) {
+func (s *Stream) Reset(code uint64) error {
 	const userClosed = true
-	s.resetInternal(code, userClosed)
+	return s.resetInternal(code, userClosed)
 }
 
 // resetInternal resets the send side of the stream.
 //
 // If userClosed is true, this is s.Reset.
 // If userClosed is false, this is a reaction to a STOP_SENDING frame.
-func (s *Stream) resetInternal(code uint64, userClosed bool) {
+func (s *Stream) resetInternal(code uint64, userClosed bool) error {
 	s.outgate.lock()
 	defer s.outUnlock()
 	if s.IsReadOnly() {
-		return
+		return errors.New("reset of read-only stream")
+	}
+	if code > quicwire.MaxVarint {
+		return errors.New("stream error code out of range")
 	}
 	if userClosed {
 		// Mark that the user closed the stream.
 		s.outclosed.set()
 	}
 	if s.outreset.isSet() {
-		return
-	}
-	if code > quicwire.MaxVarint {
-		code = quicwire.MaxVarint
+		return nil
 	}
 	// We could check here to see if the stream is closed and the
 	// peer has acked all the data and the FIN, but sending an
 	// extra RESET_STREAM in this case is harmless.
 	s.outreset.set()
 	s.outresetcode = code
+	s.outbufmu.Lock()
 	s.outbuf = nil
 	s.outbufoff = 0
+	s.outbufmu.Unlock()
 	s.out.discardBefore(s.out.end)
 	s.outunsent = rangeset[int64]{}
 	s.outblocked.clear()
+	return nil
 }
 
 // connHasClosed indicates the stream's conn has closed.
@@ -613,6 +697,11 @@ func (s *Stream) connHasClosed() {
 	if !s.inset.isrange(0, s.insize) && s.inresetcode == -1 {
 		if localClose {
 			s.inclosed.set()
+			s.inbufmu.Lock()
+			s.inbuf = nil
+			s.inbufoff = 0
+			s.inbufmu.Unlock()
+			s.in.discardBefore(s.in.end)
 		} else {
 			s.inresetcode = streamResetByConnClose
 		}
@@ -654,7 +743,7 @@ func (s *Stream) inUnlockNoQueue() streamState {
 		state = streamInDone
 	case s.inresetcode != -1: // reset by peer
 		fallthrough
-	case s.in.start == s.insize: // all data received and read
+	case s.in.start == s.insize && s.inset.isrange(0, s.insize): // all data received and read
 		// We don't increase MAX_STREAMS until the user calls ReadClose or Close,
 		// so the receive side is not finished until inclosed is set.
 		if s.inclosed.isSet() {
@@ -737,16 +826,45 @@ func (s *Stream) handleData(off int64, b []byte, fin bool) error {
 	if err := s.checkStreamBounds(end, fin); err != nil {
 		return err
 	}
-	if s.inclosed.isSet() || s.inresetcode != -1 {
-		// The user read-closed the stream, or the peer reset it.
-		// Either way, we can discard this frame.
+	if s.inresetcode != -1 {
+		// The peer reset the stream, so we can discard this frame.
 		return nil
 	}
+	var added int64
 	if s.insize == -1 && end > s.in.end {
-		added := end - s.in.end
+		added = end - s.in.end
 		if err := s.conn.handleStreamBytesReceived(added); err != nil {
 			return err
 		}
+	}
+	if s.inclosed.isSet() {
+		// We read-closed the stream: discard data without buffering,
+		// but keep tracking flow control and ranges so FIN can retire it.
+		if added > 0 {
+			s.conn.handleStreamBytesReadOnLoop(added)
+			// Read-closed streams are guaranteed to hold no buffered data.
+			// Just move s.in past the discarded bytes, no need to clear s.inbuf.
+			s.in.discardBefore(end)
+		}
+		s.inset.add(off, end)
+		if fin {
+			s.insize = end
+		}
+		return nil
+	}
+	if len(s.inset) > 0 && s.inset[0].contains(off) {
+		// We've received at least some of this data,
+		// and potentially moved it into s.inbuf
+		// (since it's part of the first range of received data).
+		// Avoid rewriting this data into s.in, since doing so could race
+		// with a reader reading the same data.
+		//
+		// (Note: We could apply additional checks here, to detect the peer
+		// sending us different data than we received the first time.
+		// We currently don't bother.)
+		newOff := min(end, s.inset[0].end)
+		b = b[newOff-off:]
+		off = newOff
 	}
 	s.in.writeAt(b, off)
 	s.inset.add(off, end)
@@ -776,7 +894,12 @@ func (s *Stream) handleReset(code uint64, finalSize int64) error {
 			return err
 		}
 	}
-	s.conn.handleStreamBytesReadOnLoop(finalSize - s.in.start)
+	s.inbufmu.Lock()
+	unread := max(0, finalSize-s.in.start-int64(len(s.inbuf)))
+	s.inbuf = nil
+	s.inbufoff = 0
+	s.inbufmu.Unlock()
+	s.conn.handleStreamBytesReadOnLoop(unread)
 	s.in.discardBefore(s.in.end)
 	s.inresetcode = int64(code)
 	s.insize = finalSize
@@ -913,15 +1036,11 @@ func (s *Stream) ackOrLossData(pnum packetNumber, start, end int64, fin bool, fa
 // false if not everything fit in the current packet.
 func (s *Stream) appendInFramesLocked(w *packetWriter, pnum packetNumber, pto bool) bool {
 	if s.inclosed.shouldSendPTO(pto) {
-		// We don't currently have an API for setting the error code.
-		// Just send zero.
-		code := uint64(0)
-		if !w.appendStopSendingFrame(s.id, code) {
+		if !w.appendStopSendingFrame(s.id, s.inclosedcode) {
 			return false
 		}
 		s.inclosed.setSent(pnum)
 	}
-	// TODO: STOP_SENDING
 	if s.insendmax.shouldSendPTO(pto) {
 		// MAX_STREAM_DATA
 		maxStreamData := s.in.start + s.inmaxbuf
@@ -943,7 +1062,7 @@ func (s *Stream) appendOutFramesLocked(w *packetWriter, pnum packetNumber, pto b
 	if s.outreset.isSet() {
 		// RESET_STREAM
 		if s.outreset.shouldSendPTO(pto) {
-			if !w.appendResetStreamFrame(s.id, s.outresetcode, min(s.outwin, s.out.end)) {
+			if !w.appendResetStreamFrame(s.id, s.outresetcode, s.outmaxsent) {
 				return false
 			}
 			s.outreset.setSent(pnum)

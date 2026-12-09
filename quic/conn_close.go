@@ -2,8 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
@@ -107,11 +105,12 @@ func (c *Conn) setState(now time.Time, state connState) {
 		c.setFinalError(nil)
 	}
 	if state != connStateAlive {
+		c.restartIdleTimer(now) // disable idle timer
 		c.streamsCleanup()
 	}
 }
 
-// confirmHandshake is called when the TLS handshake completes.
+// handshakeDone is called when the TLS handshake completes.
 func (c *Conn) handshakeDone() {
 	close(c.lifetime.readyc)
 }
@@ -277,7 +276,7 @@ func (c *Conn) Close() error {
 // Wait will return with a non-nil error after the drain period expires.
 //
 // If the peer closes the connection with a NO_ERROR transport error, Wait returns nil.
-// If the peer closes the connection with an application error, Wait returns an ApplicationError
+// If the peer closes the connection with an application error, Wait returns a ConnectionCloseError
 // containing the peer's error code and reason.
 // If the peer closes the connection with any other status, Wait returns a non-nil error.
 func (c *Conn) Wait(ctx context.Context) error {
@@ -290,7 +289,7 @@ func (c *Conn) Wait(ctx context.Context) error {
 // Abort closes the connection and returns immediately.
 //
 // If err is nil, Abort sends a transport error of NO_ERROR to the peer.
-// If err is an ApplicationError, Abort sends its error code and text.
+// If err is a ConnectionCloseError, Abort sends its error code and text.
 // Otherwise, Abort sends a transport error of APPLICATION_ERROR with the error's text.
 func (c *Conn) Abort(err error) {
 	if err == nil {
@@ -337,6 +336,6 @@ func (c *Conn) enterDraining(now time.Time) {
 // exit fully terminates a connection immediately.
 func (c *Conn) exit() {
 	c.sendMsg(func(now time.Time, c *Conn) {
-		c.abortImmediately(now, errors.New("connection closed"))
+		c.abortImmediately(now, errConnClosed)
 	})
 }

@@ -2,20 +2,16 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build go1.21
-
 package quic
 
 import (
-	"net/netip"
 	"sync"
 )
 
 type datagram struct {
-	b         []byte
-	localAddr netip.AddrPort
-	peerAddr  netip.AddrPort
-	ecn       ecnBits
+	b    []byte
+	path pathAddrs
+	ecn  ecnBits
 }
 
 // Explicit Congestion Notification bits.
